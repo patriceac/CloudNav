@@ -670,6 +670,7 @@ struct SharedHistoryRead { std::string documents[2]; bool missing[2] = {}; };
 bool ReadSharedHistoryAccount(DialogContext& context, int i, const std::wstring& config,
     SharedHistoryRead& history, std::wstring& error);
 void ApplySharedHistory(DialogContext& context, SyncAnalysis& analysis, const SharedHistoryRead& history);
+bool RecoverArchivedOverwrites(DialogContext& context, SyncAnalysis& analysis, std::wstring& error);
 
 bool ReadCurrentSync(DialogContext& context, SyncAnalysis& analysis, std::wstring& error,
     MigrationStage stage = MigrationStage::Analyzing, bool withHistory = false) {
@@ -745,7 +746,11 @@ bool ReadCurrentSync(DialogContext& context, SyncAnalysis& analysis, std::wstrin
     context.parallelListing = false;
     if (!success) return false;
     if (analysis.binding != SyncBinding(context)) { error = L"The accounts changed during analysis. Analyze again."; return false; }
-    if (withHistory) ApplySharedHistory(context, analysis, history);
+    if (withHistory) {
+        ApplySharedHistory(context, analysis, history);
+        analysis.complete = !context.cancelRequested;
+        if (!RecoverArchivedOverwrites(context, analysis, error)) return false;
+    }
     analysis.complete = !context.cancelRequested;
     return analysis.complete;
 }
@@ -852,9 +857,33 @@ bool RefreshSharedHistory(DialogContext& context, SyncAnalysis& analysis, std::w
     return true;
 }
 
+bool RecoverArchivedOverwrites(DialogContext& context, SyncAnalysis& analysis, std::wstring& error) {
+    if (!analysis.recoveryExpired && analysis.pendingMoves.empty()) return true;
+    for (const auto& row : analysis.Plan(SyncMode::Bidirectional)) {
+        if (row.action != SyncAction::DeleteGoogle && row.action != SyncAction::DeleteOneDrive) continue;
+        const bool destinationOneDrive = row.action == SyncAction::DeleteGoogle;
+        const auto& remote = destinationOneDrive ? context.oneDrivePath : context.googlePath;
+        for (const auto& generation : analysis.archiveGenerations) {
+            std::string output; DWORD code = 0;
+            const auto path = remote + L".CloudNav-history/" + Utf8ToWide(generation) + L"/" + Utf8ToWide(row.path);
+            if (!SharedHistoryCommand(context, {L"lsjson", path, L"--stat"}, error, &output, &code)) {
+                if (code != 3 && code != 4) return false;
+                error.clear(); continue;
+            }
+            if (SyncJson::parse(output).at("IsDir").get<bool>()) {
+                error = L"A recovery archive path is a directory. No files changed."; return false;
+            }
+            analysis.recoveryCopies.emplace(destinationOneDrive, row.path);
+            break;
+        }
+    }
+    return true;
+}
+
 bool SaveSharedHistory(DialogContext& context, const SyncJson& baseline, const std::string& generation,
-    bool pending, std::wstring& error, const std::vector<SyncMove>& moves = {}, const std::string& movePhase = "copy") {
-    const auto document = SharedSyncState(baseline, generation, pending, SyncClockSeconds(), moves, movePhase);
+    bool pending, std::wstring& error, const std::vector<SyncMove>& moves = {}, const std::string& movePhase = "copy",
+    const std::vector<std::string>& archives = {}) {
+    const auto document = SharedSyncState(baseline, generation, pending, SyncClockSeconds(), moves, movePhase, archives);
     const auto path = SyncStatePath(context) + L".upload";
     if (!WriteEvidence(path, document)) { error = L"Unable to prepare cloud sync history."; return false; }
     for (bool oneDrive : {true, false}) {
@@ -976,19 +1005,21 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
         error = L"Unable to create a sync run identifier."; return false;
     }
     const std::wstring stamp = runText;
+    auto archives = context.sync.archiveGenerations;
+    archives.push_back(WideToUtf8(stamp));
     const auto& od = context.oneDrivePath;
     const auto& gd = context.googlePath;
     const auto backup = [&](const std::wstring& remote) { return remote + L".CloudNav-history/" + stamp; };
     const auto state = SyncStatePath(context);
     // Persist move intent before copying, then a verification receipt before
-    // deleting old paths. Other interrupted operations remain non-deleting.
+    // deleting old paths. Ordinary removals always retain an archive copy.
     if (!WriteEvidence(state + L".pending", "{\"pending\":true}")) {
         error = L"Unable to save the recovery journal."; return false;
     }
     const auto generation = context.sync.moveGeneration.empty() ? std::filesystem::path(stamp).generic_u8string() : context.sync.moveGeneration;
     const SyncJson pendingBaseline = {{"version", 1}, {"binding", context.historyBinding},
         {"oneDrive", SaveSyncInventory(context.sync.previousOneDrive)}, {"google", SaveSyncInventory(context.sync.previousGoogle)}};
-    if (!SaveSharedHistory(context, pendingBaseline, generation, true, error, moves) || !checkpoint("journal")) return false;
+    if (!SaveSharedHistory(context, pendingBaseline, generation, true, error, moves, "copy", archives) || !checkpoint("journal")) return false;
     const auto baseArgs = [&](const wchar_t* command, const std::wstring& source, const std::wstring& destination) {
         return std::vector<std::wstring>{command, source, destination, L"--config", context.configPath,
             L"--use-json-log", L"--stats", L"1s", L"--stats-log-level", L"NOTICE", L"--drive-skip-gdocs"};
@@ -1062,7 +1093,7 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
             args.insert(args.end(), {L"--download", L"--files-from-raw", listPath, L"--one-way"});
             const bool verified = RunProcess(context, args, MigrationStage::Verifying, error);
             DeleteFileW(listPath.c_str());
-            if (!verified || !SaveSharedHistory(context, pendingBaseline, generation, true, error, moves, "remove") ||
+            if (!verified || !SaveSharedHistory(context, pendingBaseline, generation, true, error, moves, "remove", archives) ||
                 !checkpoint("verified")) return false;
             for (const auto& move : moves) {
                 const auto& account = move.onGoogle ? od : gd;
@@ -1354,6 +1385,7 @@ std::wstring CurrentPlanDetails(const DialogContext& context) {
         L"→ Google Drive : " + std::to_wstring(toGoogle) + L"    → OneDrive : " + std::to_wstring(toOneDrive) +
         L"    Planned data: " + FormatBytes(SyncPlannedBytes(context.sync, rows)) + L"\r\n" +
         (context.mode != SyncMode::Bidirectional ? L"Copy missing/newer source files directly; no archiving. Extra destination files are kept." :
+        context.sync.recoveryExpired ? L"Recovery: resume from saved history; removals are archived and edits are preserved." :
         context.sync.recovery ? L"Recovery: merge without removals. New history will be created after success." :
         context.sync.hasBaseline ? L"History available: deletions are propagated with archiving." :
         L"First merge: no removals. Newer files win; equal-date conflicts keep both.");
@@ -2318,7 +2350,7 @@ int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath
                     std::filesystem::last_write_time(context.oneDrivePath + path, now);
                     std::filesystem::last_write_time(context.googlePath + path, now);
                 }
-                passed = passed && analyzeSync();
+                passed = passed && analyzeSync() && UnattendedSyncBlocker(context.sync, context.plan, 10).empty();
                 const auto starts = context.processStarts.load();
                 passed = passed && ExecuteSyncPlan(context, error) && context.processStarts == starts + 15 &&
                     context.transferProgress.CopiedFiles() == 9 && context.transferProgress.SkippedFiles() == 0;
@@ -2353,6 +2385,64 @@ int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath
                     for (const auto& row : context.sync.Plan(SyncMode::Bidirectional))
                         passed = passed && row.action != SyncAction::DeleteGoogle && row.action != SyncAction::DeleteOneDrive;
                     passed = passed && ExecuteSyncPlan(context, error) && read(context.googlePath + L"both.txt") == "Google version";
+                }
+            }
+            if (passed) {
+                step = "automaticExpiredDeletionRecovery";
+                for (const bool deletedOnGoogle : {true, false}) {
+                    const std::wstring name = deletedOnGoogle ? L"expired-google.txt" : L"expired-onedrive.txt";
+                    passed = passed && WriteEvidence(context.oneDrivePath + name, "unchanged survivor") &&
+                        WriteEvidence(context.googlePath + name, "unchanged survivor") && analyzeSync() &&
+                        ExecuteSyncPlan(context, error);
+                    if (!passed) break;
+                    const auto baseline = SyncJson::parse(ReadSyncFile(SharedHistoryPath(context, true))).at("data").at("baseline");
+                    const auto journal = SharedSyncState(baseline, "expired-deletion", true, SyncClockSeconds() - 31 * 60);
+                    passed = WriteEvidence(SharedHistoryPath(context, true), journal) &&
+                        WriteEvidence(SharedHistoryPath(context, false), journal) &&
+                        DeleteFileW(((deletedOnGoogle ? context.googlePath : context.oneDrivePath) + name).c_str()) &&
+                        RunUnattendedSync(context, false, false, L"", 10, error) == 0 &&
+                        !std::filesystem::exists(context.oneDrivePath + name) &&
+                        !std::filesystem::exists(context.googlePath + name) &&
+                        !std::filesystem::exists(SyncStatePath(context) + L".pending");
+                    bool archived = false;
+                    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                        (deletedOnGoogle ? context.oneDrivePath : context.googlePath) + L".CloudNav-history"))
+                        if (entry.is_regular_file() && entry.path().filename() == name) archived |= read(entry.path()) == "unchanged survivor";
+                    passed = passed && archived && RunUnattendedSync(context, false, false, L"", 10, error) == 0;
+                }
+            }
+            if (passed) {
+                step = "automaticArchivedOverwriteRecovery";
+                for (const bool destinationOneDrive : {true, false}) {
+                    const std::wstring name = destinationOneDrive ? L"overwrite-onedrive.txt" : L"overwrite-google.txt";
+                    passed = passed && WriteEvidence(context.oneDrivePath + name, "newer unchanged source") &&
+                        WriteEvidence(context.googlePath + name, "newer unchanged source") && analyzeSync() &&
+                        ExecuteSyncPlan(context, error);
+                    if (!passed) break;
+                    const auto baseline = SyncJson::parse(ReadSyncFile(SharedHistoryPath(context, true))).at("data").at("baseline");
+                    const auto journal = SharedSyncState(baseline, "legacy-overwrite", true, SyncClockSeconds() - 31 * 60);
+                    const auto overwriteDestination = (destinationOneDrive ? context.oneDrivePath : context.googlePath) + name;
+                    const auto archive = (destinationOneDrive ? context.oneDrivePath : context.googlePath) + L".CloudNav-history/legacy-overwrite/" + name;
+                    passed = WriteEvidence(overwriteDestination, "older destination archived before crash") && EnsureParentDirectory(archive) &&
+                        MoveFileW(overwriteDestination.c_str(), archive.c_str()) && WriteEvidence(SharedHistoryPath(context, true), journal) &&
+                        WriteEvidence(SharedHistoryPath(context, false), journal);
+                    context.syncTestStopAfter = "journal";
+                    passed = passed && RunUnattendedSync(context, false, false, L"", 10, error) == 1 &&
+                        error == L"Synthetic interruption at journal";
+                    context.syncTestStopAfter.clear();
+                    if (!passed) break;
+                    auto retry = SyncJson::parse(ReadSyncFile(SharedHistoryPath(context, true)));
+                    retry["data"]["pendingSince"] = SyncClockSeconds() - 31 * 60;
+                    retry["sha256"] = SyncDigest(retry.at("data").dump());
+                    passed = WriteEvidence(SharedHistoryPath(context, true), retry.dump()) &&
+                        WriteEvidence(SharedHistoryPath(context, false), retry.dump());
+                    std::filesystem::last_write_time(SyncStatePath(context) + L".pending",
+                        std::filesystem::file_time_type::clock::now() - std::chrono::minutes(31));
+                    error.clear();
+                    passed = passed && RunUnattendedSync(context, false, false, L"", 10, error) == 0 &&
+                        read(context.oneDrivePath + name) == "newer unchanged source" &&
+                        read(context.googlePath + name) == "newer unchanged source" &&
+                        read(archive) == "older destination archived before crash";
                 }
             }
             if (passed) {

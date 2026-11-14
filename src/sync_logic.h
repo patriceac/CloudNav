@@ -389,6 +389,8 @@ struct SyncAnalysis {
     SyncInventory oneDrive, google, previousOneDrive, previousGoogle;
     SyncIgnoredPaths ignoredGooglePaths;
     std::vector<SyncMove> pendingMoves;
+    std::vector<std::string> archiveGenerations;
+    std::set<std::pair<bool, std::string>> recoveryCopies; // destination is OneDrive
     std::string moveGeneration;
     bool complete = false;
     bool hasBaseline = false;
@@ -461,6 +463,7 @@ struct SyncAnalysis {
     }
 
     std::vector<SyncRow> Plan(SyncMode mode) const {
+        const bool useHistory = hasBaseline || recoveryExpired || !pendingMoves.empty();
         std::set<std::string> paths;
         for (const auto* inventory : {&oneDrive, &google}) for (const auto& item : *inventory) paths.insert(item.first);
         for (const auto& item : ignoredGooglePaths) paths.insert(item.first);
@@ -515,14 +518,14 @@ struct SyncAnalysis {
             }
             else if (!same) {
                 const auto oldA = previousOneDrive.find(path), oldB = previousGoogle.find(path);
-                const bool hadA = hasBaseline && oldA != previousOneDrive.end();
-                const bool hadB = hasBaseline && oldB != previousGoogle.end();
-                const bool changedA = a && (!hadA || !(od->second == oldA->second));
-                const bool changedB = b && (!hadB || !(gd->second == oldB->second));
+                const bool hadA = useHistory && oldA != previousOneDrive.end();
+                const bool hadB = useHistory && oldB != previousGoogle.end();
+                const bool changedA = a && (!hadA || !SyncSnapshotMatches(oldA->second, od->second));
+                const bool changedB = b && (!hadB || !SyncSnapshotMatches(oldB->second, gd->second));
                 if (a && b) row.action = od->second.time.substr(0, 19) > gd->second.time.substr(0, 19) ? SyncAction::ToGoogle :
                     gd->second.time.substr(0, 19) > od->second.time.substr(0, 19) ? SyncAction::ToOneDrive : SyncAction::KeepBoth;
-                else if (a) row.action = hadB && !changedA ? SyncAction::DeleteOneDrive : SyncAction::ToGoogle;
-                else row.action = hadA && !changedB ? SyncAction::DeleteGoogle : SyncAction::ToOneDrive;
+                else if (a) row.action = hadB && !changedA && !recoveryCopies.count({false, path}) ? SyncAction::DeleteOneDrive : SyncAction::ToGoogle;
+                else row.action = hadA && !changedB && !recoveryCopies.count({true, path}) ? SyncAction::DeleteGoogle : SyncAction::ToOneDrive;
                 // Edit-versus-delete preserves the edited file on both sides.
                 row.editDeleteConflict = (a && !b && hadB && changedA) || (b && !a && hadA && changedB);
             }

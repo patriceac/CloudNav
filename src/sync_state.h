@@ -49,9 +49,11 @@ inline std::vector<SyncMove> ReadSyncMoves(const SyncJson& rows) {
 }
 
 inline std::string SharedSyncState(const SyncJson& baseline, const std::string& generation, bool pending,
-    std::uint64_t pendingSince = SyncClockSeconds(), const std::vector<SyncMove>& moves = {}, const std::string& movePhase = "copy") {
+    std::uint64_t pendingSince = SyncClockSeconds(), const std::vector<SyncMove>& moves = {}, const std::string& movePhase = "copy",
+    const std::vector<std::string>& archives = {}) {
     SyncJson data = {{"baseline", baseline}, {"generation", generation}, {"pending", pending}};
     if (pending) data["pendingSince"] = pendingSince;
+    if (pending && !archives.empty()) data["archives"] = archives;
     if (pending && !moves.empty()) { data["moves"] = SaveSyncMoves(moves); data["movePhase"] = movePhase; }
     return SyncJson{{"version", data.contains("moves") ? 2 : 1}, {"data", data}, {"sha256", SyncDigest(data.dump())}}.dump();
 }
@@ -70,6 +72,8 @@ inline SyncJson ReadSharedSyncData(const std::string& text, const std::string& b
         if (!pending || ReadSyncMoves(data.at("moves")).empty() ||
             (phase != "copy" && phase != "remove")) throw std::runtime_error("Invalid move journal");
     } else if (data.contains("moves")) throw std::runtime_error("Invalid move journal version");
+    for (const auto& archive : data.value("archives", pending ? std::vector<std::string>{data.at("generation").get<std::string>()} : std::vector<std::string>{}))
+        if (!SafeSyncPath(archive) || archive.find('/') != std::string::npos) throw std::runtime_error("Invalid recovery archive path");
     return data;
 }
 
@@ -80,8 +84,8 @@ inline bool SameSyncBaseline(const SyncJson& a, const SyncJson& b, const std::st
         SaveSyncInventory(left.previousGoogle) == SaveSyncInventory(right.previousGoogle);
 }
 
-// Completed history authorizes ordinary removals. A write-ahead move journal
-// authorizes only its recorded moves, which must be reverified before deletion.
+// Matching history authorizes archived removals of unchanged survivors once an
+// interrupted run expires. Recorded moves are reverified before direct deletion.
 inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& google,
     const std::string& binding, SyncAnalysis& analysis, std::uint64_t now = SyncClockSeconds(), std::uint64_t localPendingSince = 0) {
     analysis.hasBaseline = false;
@@ -89,6 +93,8 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
     analysis.recovery = true;
     analysis.recoveryExpired = false;
     analysis.pendingMoves.clear();
+    analysis.archiveGenerations.clear();
+    analysis.recoveryCopies.clear();
     analysis.moveGeneration.clear();
     try {
         auto data = ReadSharedSyncData(oneDrive, binding);
@@ -97,8 +103,11 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
             // A crash can interrupt either mirrored journal upload or final
             // commit. Replay the same intent and verify the files again.
             if (!data.contains("moves")) {
-                if (!other.contains("moves")) return false;
-                std::swap(data, other);
+                if (other.contains("moves")) std::swap(data, other);
+                else if (data.empty() || other.empty() ||
+                    (!data.at("pending").get<bool>() && !other.at("pending").get<bool>()) ||
+                    !SameSyncBaseline(data.at("baseline"), other.at("baseline"), binding)) return false;
+                else if (!data.at("pending").get<bool>()) std::swap(data, other);
             }
             const auto& peer = other;
             if (!peer.is_null() && !peer.empty()) {
@@ -113,12 +122,19 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
         const bool pending = data.at("pending").get<bool>();
         if (!LoadSyncBaseline(data.at("baseline").dump(), binding, analysis)) return false;
         if (pending) {
-            // An expired journal permits a non-deleting retry, not a deletion baseline.
+            // Keep recovery explicit; expiry permits comparison with this validated baseline.
             analysis.hasBaseline = false;
-            analysis.recoveryExpired = SyncRecoveryExpired((std::max)(data.value("pendingSince", std::uint64_t{0}), localPendingSince), now);
+            auto since = (std::max)(data.value("pendingSince", std::uint64_t{0}), localPendingSince);
+            if (!other.empty() && other.at("pending").get<bool>()) since = (std::max)(since, other.value("pendingSince", std::uint64_t{0}));
+            analysis.recoveryExpired = SyncRecoveryExpired(since, now);
             if (data.contains("moves")) {
                 analysis.pendingMoves = ReadSyncMoves(data.at("moves"));
                 analysis.moveGeneration = data.at("generation").get<std::string>();
+            }
+            for (const auto* journal : {&data, &other}) if (!journal->empty() && journal->at("pending").get<bool>()) {
+                for (const auto& archive : journal->value("archives", std::vector<std::string>{journal->at("generation").get<std::string>()}))
+                    if (std::find(analysis.archiveGenerations.begin(), analysis.archiveGenerations.end(), archive) == analysis.archiveGenerations.end())
+                        analysis.archiveGenerations.push_back(archive);
             }
             return false;
         }
@@ -133,17 +149,8 @@ inline std::string UnattendedSyncBlocker(const SyncAnalysis& analysis, const std
     if ((!analysis.hasBaseline || analysis.recovery) && !analysis.recoveryExpired && analysis.pendingMoves.empty()) return "Sync history needs review. Run a two-way sync in CloudNav first.";
     size_t od = 0, gd = 0;
     for (const auto& row : rows) {
-        if (analysis.recoveryExpired && (row.action == SyncAction::DeleteOneDrive || row.action == SyncAction::DeleteGoogle))
-            return "Recovery must finish before files can be removed.";
-        // A pending baseline cannot distinguish an interrupted overwrite from
-        // a user's move or deletion. Expiry must not silently restore an old
-        // destination path alongside its renamed/moved replacement.
-        if ((analysis.recoveryExpired || !analysis.pendingMoves.empty()) &&
-            ((row.action == SyncAction::ToGoogle && analysis.previousGoogle.count(row.path) && !analysis.google.count(row.path)) ||
-             (row.action == SyncAction::ToOneDrive && analysis.previousOneDrive.count(row.path) && !analysis.oneDrive.count(row.path))))
-            return "Recovery could restore a moved or deleted file. Open Detailed sync to review the plan.";
-        if (row.action == SyncAction::Blocked || row.action == SyncAction::KeepBoth || row.editDeleteConflict)
-            return "Conflicts need review in CloudNav. No files were changed.";
+        if (row.action == SyncAction::Blocked)
+            return "Ambiguous paths prevent synchronization. No files were changed.";
         od += row.action == SyncAction::DeleteOneDrive;
         gd += row.action == SyncAction::DeleteGoogle;
     }

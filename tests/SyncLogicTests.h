@@ -261,17 +261,26 @@ inline void RunSyncLogicTests() {
     assert(!LoadSharedSyncState(pending, pending, "account-pair", loaded, 2800) && loaded.recoveryExpired && !loaded.hasBaseline);
     loaded.complete = true; loaded.oneDrive = loaded.previousOneDrive; loaded.google.clear();
     const auto recoveryPlan = loaded.Plan(SyncMode::Bidirectional);
-    assert(!UnattendedSyncBlocker(loaded, recoveryPlan, 10).empty()); // do not restore historical paths unattended
+    assert(std::all_of(recoveryPlan.begin(), recoveryPlan.end(), [](const auto& row) {
+        return row.action == SyncAction::DeleteOneDrive;
+    })); // archive unchanged survivors rather than recreating deleted paths
+    assert(UnattendedSyncBlocker(loaded, recoveryPlan, 100).empty());
     for (auto remove : {SyncAction::DeleteGoogle, SyncAction::DeleteOneDrive})
         assert(!UnattendedSyncBlocker(loaded, {{"file", '+', remove}}, 10).empty());
-    assert(!UnattendedSyncBlocker(loaded, {{"file", '*', SyncAction::KeepBoth}}, 10).empty());
+    assert(UnattendedSyncBlocker(loaded, {{"file", '*', SyncAction::KeepBoth}}, 10).empty());
     assert(!LoadSharedSyncState(pending, pending, "account-pair", loaded, 2800, 2000) && !loaded.recoveryExpired);
     auto legacyPending = SyncJson::parse(pending);
     legacyPending["data"].erase("pendingSince");
     legacyPending["sha256"] = SyncDigest(legacyPending["data"].dump());
     assert(!LoadSharedSyncState(legacyPending.dump(), legacyPending.dump(), "account-pair", loaded, 2800) && !loaded.recoveryExpired);
     assert(!LoadSharedSyncState(legacyPending.dump(), legacyPending.dump(), "account-pair", loaded, 2800, 1000) && loaded.recoveryExpired);
-    assert(!LoadSharedSyncState(pending, shared, "account-pair", loaded, 2800) && !loaded.recoveryExpired);
+    assert(!LoadSharedSyncState(pending, shared, "account-pair", loaded, 2800) && loaded.recoveryExpired);
+    const auto newerPending = SharedSyncState(state, "retry", true, 2000, {}, "copy", {"interrupted", "retry"});
+    assert(!LoadSharedSyncState(pending, newerPending, "account-pair", loaded, 2800) && !loaded.recoveryExpired);
+    assert(!LoadSharedSyncState(pending, newerPending, "account-pair", loaded, 3800) && loaded.recoveryExpired);
+    assert(loaded.archiveGenerations == std::vector<std::string>({"interrupted", "retry"}));
+    const auto invalidArchive = SharedSyncState(state, "retry", true, 1000, {}, "copy", {"../outside"});
+    assert(!LoadSharedSyncState(invalidArchive, invalidArchive, "account-pair", loaded, 2800) && !loaded.recoveryExpired);
     assert(!LoadSharedSyncState(pending, pending, "another-root", loaded, 2800) && !loaded.recoveryExpired);
     auto tamperedPending = SyncJson::parse(pending);
     tamperedPending["data"]["pendingSince"] = 1;
@@ -289,6 +298,32 @@ inline void RunSyncLogicTests() {
         assert(row != rows.end());
         return row->action;
     };
+    for (const bool deletedOnGoogle : {true, false}) {
+        SyncAnalysis recovered;
+        recovered.complete = true;
+        auto identified = original; identified.id = "original-provider-object";
+        recovered.oneDrive = recovered.google = {{"scan.pdf", identified}};
+        const SyncJson recoveryBaseline = {{"version", 1}, {"binding", "deleted-pair"},
+            {"oneDrive", SaveSyncInventory(recovered.oneDrive)}, {"google", SaveSyncInventory(recovered.google)}};
+        const auto journal = SharedSyncState(recoveryBaseline, "expired-deletion", true, 1000);
+        assert(!LoadSharedSyncState(journal, journal, "deleted-pair", recovered, 2800) && recovered.recoveryExpired);
+        (deletedOnGoogle ? recovered.google : recovered.oneDrive).clear();
+        const auto deletion = recovered.Plan(SyncMode::Bidirectional);
+        assert(rowAction(deletion, "scan.pdf") == (deletedOnGoogle ? SyncAction::DeleteOneDrive : SyncAction::DeleteGoogle));
+        assert(UnattendedSyncBlocker(recovered, deletion, 100).empty());
+        assert(!UnattendedSyncBlocker(recovered, deletion, 10).empty()); // removal limit still applies
+        recovered.recoveryCopies.emplace(!deletedOnGoogle, "scan.pdf"); // archive proves an interrupted overwrite
+        assert(rowAction(recovered.Plan(SyncMode::Bidirectional), "scan.pdf") ==
+            (deletedOnGoogle ? SyncAction::ToGoogle : SyncAction::ToOneDrive));
+        recovered.recoveryCopies.clear();
+        auto& survivor = (deletedOnGoogle ? recovered.oneDrive : recovered.google).at("scan.pdf");
+        survivor.id = "recreated-object";
+        assert(rowAction(recovered.Plan(SyncMode::Bidirectional), "scan.pdf") ==
+            (deletedOnGoogle ? SyncAction::ToGoogle : SyncAction::ToOneDrive));
+        survivor = changed;
+        const auto edited = recovered.Plan(SyncMode::Bidirectional);
+        assert(edited.front().editDeleteConflict && UnattendedSyncBlocker(recovered, edited, 10).empty());
+    }
     for (const bool movedOnGoogle : {true, false}) {
         for (const auto* newPath : {"renamed.pdf", "Health/scan.pdf", "Health/renamed.pdf"}) {
             SyncAnalysis moved;
@@ -331,7 +366,8 @@ inline void RunSyncLogicTests() {
             const auto ambiguousPlan = twoOldPaths.Plan(SyncMode::Bidirectional);
             assert(rowAction(ambiguousPlan, "scan.pdf") != finishMove);
             assert(rowAction(ambiguousPlan, "also-old.pdf") != finishMove);
-            assert(!UnattendedSyncBlocker(twoOldPaths, ambiguousPlan, 100).empty());
+            assert(rowAction(ambiguousPlan, "scan.pdf") == (movedOnGoogle ? SyncAction::DeleteOneDrive : SyncAction::DeleteGoogle));
+            assert(UnattendedSyncBlocker(twoOldPaths, ambiguousPlan, 100).empty()); // archive instead of guessing a move
             (movedOnGoogle ? twoOldPaths.previousGoogle : twoOldPaths.previousOneDrive)["scan.pdf"].id = "moved-object";
             (movedOnGoogle ? twoOldPaths.google : twoOldPaths.oneDrive)[newPath].id = "moved-object";
             assert(twoOldPaths.Moves().size() == 1 && twoOldPaths.Moves().front().from == "scan.pdf");
@@ -340,11 +376,11 @@ inline void RunSyncLogicTests() {
             (movedOnGoogle ? twoOldPaths.previousGoogle : twoOldPaths.previousOneDrive)["scan.pdf"].id = "moved-object";
             (movedOnGoogle ? twoOldPaths.oneDrive : twoOldPaths.google)["scan.pdf"] = changed;
             assert(twoOldPaths.Moves().empty());
-            assert(!UnattendedSyncBlocker(twoOldPaths, twoOldPaths.Plan(SyncMode::Bidirectional), 100).empty());
+            assert(UnattendedSyncBlocker(twoOldPaths, twoOldPaths.Plan(SyncMode::Bidirectional), 100).empty());
 
             auto ambiguous = moved;
             (movedOnGoogle ? ambiguous.google : ambiguous.oneDrive)["unrelated-copy.pdf"] = original;
-            assert(!UnattendedSyncBlocker(ambiguous, ambiguous.Plan(SyncMode::Bidirectional), 100).empty());
+            assert(UnattendedSyncBlocker(ambiguous, ambiguous.Plan(SyncMode::Bidirectional), 100).empty());
             // Stable provider identity distinguishes an actual move from existing identical copies.
             (movedOnGoogle ? ambiguous.previousGoogle : ambiguous.previousOneDrive)["scan.pdf"].id = "moved-object";
             (movedOnGoogle ? ambiguous.google : ambiguous.oneDrive)[newPath].id = "moved-object";
@@ -422,7 +458,8 @@ inline void RunSyncLogicTests() {
     for (int i = 0; i < 10; ++i) scheduled.oneDrive[std::to_string(i)] = original;
     assert(UnattendedSyncBlocker(scheduled, {{"0", '+', SyncAction::DeleteOneDrive}}, 10).empty());
     assert(!UnattendedSyncBlocker(scheduled, {{"0", '+', SyncAction::DeleteOneDrive}, {"1", '+', SyncAction::DeleteOneDrive}}, 10).empty());
-    assert(!UnattendedSyncBlocker(scheduled, {{"0", '*', SyncAction::KeepBoth}}, 10).empty());
+    assert(UnattendedSyncBlocker(scheduled, {{"0", '*', SyncAction::KeepBoth}}, 10).empty());
+    assert(!UnattendedSyncBlocker(scheduled, {{"0", '!', SyncAction::Blocked}}, 10).empty());
     scheduled.recovery = true;
     assert(!UnattendedSyncBlocker(scheduled, {}, 10).empty());
     assert(SyncEquivalent(original, original) && !SyncEquivalent(original, changed));
