@@ -7,10 +7,10 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <gdiplus.h>
 #include <sddl.h>
 #include <filesystem>
 #include <future>
+#include <mutex>
 #include "../third_party/nlohmann/json.hpp"
 
 #include <algorithm>
@@ -27,9 +27,9 @@
 #include "logic.h"
 #include "resource.h"
 #include "ui.h"
+#include "surface.h"
 
 #pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 
@@ -53,21 +53,21 @@ enum class TransferChoice : int {
     Repoint = 2
 };
 
+enum class FolderIcon { Desktop, Documents, Pictures, Downloads, Music, Videos };
+
 struct FolderSpec {
     const KNOWNFOLDERID* id;
     const wchar_t* label;
-    int pathControl;
-    int targetControl;
-    int providerControl;
+    FolderIcon icon;
 };
 
 const std::array<FolderSpec, 6> kFolderSpecs = {{
-    {&FOLDERID_Desktop, L"Desktop", IDC_FOLDER_DESKTOP_PATH, IDC_FOLDER_DESKTOP_TARGET, IDC_FOLDER_DESKTOP_PROVIDER},
-    {&FOLDERID_Documents, L"Documents", IDC_FOLDER_DOCUMENTS_PATH, IDC_FOLDER_DOCUMENTS_TARGET, IDC_FOLDER_DOCUMENTS_PROVIDER},
-    {&FOLDERID_Pictures, L"Pictures", IDC_FOLDER_PICTURES_PATH, IDC_FOLDER_PICTURES_TARGET, IDC_FOLDER_PICTURES_PROVIDER},
-    {&FOLDERID_Downloads, L"Downloads", IDC_FOLDER_DOWNLOADS_PATH, IDC_FOLDER_DOWNLOADS_TARGET, IDC_FOLDER_DOWNLOADS_PROVIDER},
-    {&FOLDERID_Music, L"Music", IDC_FOLDER_MUSIC_PATH, IDC_FOLDER_MUSIC_TARGET, IDC_FOLDER_MUSIC_PROVIDER},
-    {&FOLDERID_Videos, L"Videos", IDC_FOLDER_VIDEOS_PATH, IDC_FOLDER_VIDEOS_TARGET, IDC_FOLDER_VIDEOS_PROVIDER}
+    {&FOLDERID_Desktop, L"Desktop", FolderIcon::Desktop},
+    {&FOLDERID_Documents, L"Documents", FolderIcon::Documents},
+    {&FOLDERID_Pictures, L"Pictures", FolderIcon::Pictures},
+    {&FOLDERID_Downloads, L"Downloads", FolderIcon::Downloads},
+    {&FOLDERID_Music, L"Music", FolderIcon::Music},
+    {&FOLDERID_Videos, L"Videos", FolderIcon::Videos}
 }};
 
 struct FolderRow {
@@ -85,41 +85,27 @@ struct PlanProfile {
     bool hasOtherChanges = false;
 };
 
-struct DialogContext {
+struct FolderContext {
     FolderProviders providers;
     std::vector<FolderRow> rows;
     bool demoMode = false;
     bool changed = false;
     bool statusIsError = false;
     bool guidanceIsWarning = false;
-    bool backupWillDisable = false;
     bool backupReleaseRequired = false;
     size_t selectedChanges = 0;
-    size_t sideEffects = 0;
     std::vector<FolderOperation> pendingPlan;
     std::string pendingIdentity;
     bool savedPlanInvalid = false;
     bool pendingNeedsRelease = false;
     bool busy = false;
     std::atomic<bool> cancelled = false;
-    ui::DialogTheme theme;
-    IStream* oneDriveLogoStream = nullptr;
-    IStream* googleDriveLogoStream = nullptr;
-    Gdiplus::Image* oneDriveLogo = nullptr;
-    Gdiplus::Image* googleDriveLogo = nullptr;
-    Gdiplus::Rect oneDriveVisibleBounds;
-    Gdiplus::Rect googleDriveVisibleBounds;
+    bool preview = false;
+    bool canReview = false;
+    TransferChoice transfer = TransferChoice::Copy;
+    std::wstring status;
+    std::wstring guidance;
 };
-
-enum class ProviderIcon : LONG_PTR {
-    None = 0,
-    OneDrive = 1,
-    GoogleDrive = 2
-};
-
-DialogContext* GetContext(HWND dialog) {
-    return reinterpret_cast<DialogContext*>(GetWindowLongPtrW(dialog, DWLP_USER));
-}
 
 std::wstring FormatWindowsError(DWORD code) {
     wchar_t* buffer = nullptr;
@@ -252,13 +238,9 @@ std::wstring FriendlyRedirectError(const std::wstring& error) {
     return error;
 }
 
-void SetStatus(HWND dialog, const std::wstring& message, bool error = false) {
-    DialogContext* context = GetContext(dialog);
-    if (context) {
-        context->statusIsError = error;
-    }
-    SetDlgItemTextW(dialog, IDC_FOLDER_STATUS, message.c_str());
-    InvalidateRect(GetDlgItem(dialog, IDC_FOLDER_STATUS), nullptr, TRUE);
+void SetStatus(FolderContext& context, const std::wstring& message, bool error = false) {
+    context.statusIsError = error;
+    context.status = message;
 }
 
 bool PathIsDirectory(const std::wstring& path) {
@@ -330,7 +312,7 @@ std::wstring PickFolder(HWND owner, const std::wstring& title) {
     return path;
 }
 
-std::wstring ResolveTarget(const DialogContext& context, const FolderRow& row) {
+std::wstring ResolveTarget(const FolderContext& context, const FolderRow& row) {
     switch (row.choice) {
     case TargetChoice::Keep:
         return row.currentPath;
@@ -360,184 +342,7 @@ std::wstring ResolveTarget(const DialogContext& context, const FolderRow& row) {
     return {};
 }
 
-void UpdateRowPreview(HWND dialog, const DialogContext& context, const FolderRow& row) {
-    const FolderLocationKind location = ClassifyFolderLocation(
-        row.currentPath, row.defaultPath,
-        context.providers.oneDriveRoot, context.providers.googleDriveRoot);
-    ProviderIcon icon = ProviderIcon::None;
-    if (location == FolderLocationKind::OneDrive) {
-        icon = ProviderIcon::OneDrive;
-    } else if (location == FolderLocationKind::GoogleDrive) {
-        icon = ProviderIcon::GoogleDrive;
-    }
-    HWND providerControl = GetDlgItem(dialog, row.spec->providerControl);
-    SetWindowLongPtrW(providerControl, GWLP_USERDATA, static_cast<LONG_PTR>(icon));
-    InvalidateRect(providerControl, nullptr, TRUE);
-
-    const bool returnsLocal = FolderReturnsLocalAfterBackupRelease(context.backupWillDisable,
-        row.spec == &kFolderSpecs[0] || row.spec == &kFolderSpecs[1] || row.spec == &kFolderSpecs[2],
-        row.choice == TargetChoice::Keep, row.currentPath, context.providers.oneDriveRoot);
-    const std::wstring target = returnsLocal ? row.defaultPath : ResolveTarget(context, row);
-    const bool changes = !PathEquals(row.currentPath, target);
-    const std::wstring label = std::wstring(row.spec->label) +
-        (returnsLocal ? L" — also returns to local storage" : changes ? L" — will change" : L"");
-    SetDlgItemTextW(dialog, row.spec->pathControl - 1, label.c_str());
-    SetDlgItemTextW(dialog, row.spec->pathControl,
-        row.currentPath.empty() ? L"Location unavailable" : row.currentPath.c_str());
-    SetDlgItemTextW(dialog, row.spec->pathControl + 2,
-        target.empty() ? L"Destination unavailable" : changes ? target.c_str() : L"Same as current location");
-    SetWindowLongPtrW(GetDlgItem(dialog, row.spec->pathControl + 2), GWLP_USERDATA,
-                      returnsLocal ? 2 : changes ? 1 : 0);
-    SendDlgItemMessageW(dialog, row.spec->pathControl - 1, WM_SETFONT,
-                       reinterpret_cast<WPARAM>(context.theme.bold), TRUE);
-}
-
-Gdiplus::Image* LoadPngResource(HINSTANCE instance, int resourceId, IStream*& stream) {
-    HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (!resource) {
-        return nullptr;
-    }
-    const DWORD size = SizeofResource(instance, resource);
-    HGLOBAL loaded = LoadResource(instance, resource);
-    const void* bytes = loaded ? LockResource(loaded) : nullptr;
-    if (!bytes || size == 0) {
-        return nullptr;
-    }
-    HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, size);
-    if (!copy) {
-        return nullptr;
-    }
-    void* destination = GlobalLock(copy);
-    if (!destination) {
-        GlobalFree(copy);
-        return nullptr;
-    }
-    CopyMemory(destination, bytes, size);
-    GlobalUnlock(copy);
-    if (FAILED(CreateStreamOnHGlobal(copy, TRUE, &stream))) {
-        GlobalFree(copy);
-        stream = nullptr;
-        return nullptr;
-    }
-    Gdiplus::Image* image = Gdiplus::Image::FromStream(stream, FALSE);
-    if (!image || image->GetLastStatus() != Gdiplus::Ok) {
-        delete image;
-        stream->Release();
-        stream = nullptr;
-        return nullptr;
-    }
-    return image;
-}
-
-Gdiplus::Rect MeasureVisibleBounds(Gdiplus::Image* image) {
-    if (!image || image->GetWidth() == 0 || image->GetHeight() == 0) {
-        return {};
-    }
-    Gdiplus::Rect fullBounds(
-        0, 0, static_cast<INT>(image->GetWidth()), static_cast<INT>(image->GetHeight()));
-    auto* bitmap = static_cast<Gdiplus::Bitmap*>(image);
-    Gdiplus::BitmapData data = {};
-    if (bitmap->LockBits(&fullBounds, Gdiplus::ImageLockModeRead,
-                         PixelFormat32bppARGB, &data) != Gdiplus::Ok) {
-        return fullBounds;
-    }
-    int left = fullBounds.Width;
-    int top = fullBounds.Height;
-    int right = -1;
-    int bottom = -1;
-    BYTE* base = static_cast<BYTE*>(data.Scan0);
-    for (int y = 0; y < fullBounds.Height; ++y) {
-        BYTE* row = base + y * data.Stride;
-        for (int x = 0; x < fullBounds.Width; ++x) {
-            if (row[x * 4 + 3] != 0) {
-                left = (std::min)(left, x);
-                top = (std::min)(top, y);
-                right = (std::max)(right, x);
-                bottom = (std::max)(bottom, y);
-            }
-        }
-    }
-    bitmap->UnlockBits(&data);
-    return right >= left && bottom >= top
-        ? Gdiplus::Rect(left, top, right - left + 1, bottom - top + 1)
-        : fullBounds;
-}
-
-int PathControlForProvider(int providerControl) {
-    for (const FolderSpec& spec : kFolderSpecs) {
-        if (spec.providerControl == providerControl) {
-            return spec.pathControl;
-        }
-    }
-    return 0;
-}
-
-int TextLineHeight(HWND control, int fallback) {
-    HDC dc = GetDC(control);
-    if (!dc) {
-        return fallback;
-    }
-    HFONT font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
-    HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
-    TEXTMETRICW metrics = {};
-    const int height = GetTextMetricsW(dc, &metrics) ? metrics.tmHeight : fallback;
-    if (oldFont) {
-        SelectObject(dc, oldFont);
-    }
-    ReleaseDC(control, dc);
-    return height;
-}
-
-void DrawProviderLogo(HDC dc, const RECT& bounds, Gdiplus::Image* image,
-                      const Gdiplus::Rect& visibleBounds, int textLineHeight) {
-    if (!image) {
-        return;
-    }
-    Gdiplus::Graphics graphics(dc);
-    graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
-    graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
-    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    const int availableWidth = bounds.right - bounds.left;
-    const int availableHeight = bounds.bottom - bounds.top;
-    const UINT sourceWidth = image->GetWidth();
-    const UINT sourceHeight = image->GetHeight();
-    if (sourceWidth == 0 || sourceHeight == 0 ||
-        visibleBounds.Width <= 0 || visibleBounds.Height <= 0) {
-        return;
-    }
-    const float scaleForWidth = static_cast<float>(availableWidth) / sourceWidth;
-    const float scaleForVisibleHeight =
-        static_cast<float>((std::min)(textLineHeight, availableHeight)) /
-        visibleBounds.Height;
-    const float scale = (std::min)(scaleForWidth, scaleForVisibleHeight);
-    const int drawWidth = static_cast<int>(sourceWidth * scale + 0.5f);
-    const int drawHeight = static_cast<int>(sourceHeight * scale + 0.5f);
-    const int x = bounds.left + (availableWidth - drawWidth) / 2;
-    const float visibleCenter = visibleBounds.Y + visibleBounds.Height / 2.0f;
-    const int y = bounds.top + static_cast<int>(
-        textLineHeight / 2.0f - visibleCenter * scale + 0.5f);
-    graphics.DrawImage(image, x, y, drawWidth, drawHeight);
-}
-
-void FillTargetCombo(HWND dialog, const DialogContext& context, FolderRow& row) {
-    HWND combo = GetDlgItem(dialog, row.spec->targetControl);
-    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep current location"));
-    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"This PC"));
-    std::wstring oneDrive = context.providers.oneDriveRoot.empty()
-        ? L"OneDrive (not detected)"
-        : ProviderAccountLabel(L"OneDrive", context.providers.oneDriveLabel);
-    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(oneDrive.c_str()));
-    SendMessageW(combo, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(context.providers.googleDriveRoot.empty()
-                     ? L"Google Drive (not detected)" : L"Google Drive"));
-    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Other folder…"));
-    SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(row.choice), 0);
-    EnableWindow(combo, row.redirectable ? TRUE : FALSE);
-}
-
-void LoadRows(HWND dialog, DialogContext& context) {
+void LoadRows(FolderContext& context) {
     context.rows.clear();
     context.rows.reserve(kFolderSpecs.size());
     const std::array<std::wstring, 6> demoCurrent = {{
@@ -560,7 +365,12 @@ void LoadRows(HWND dialog, DialogContext& context) {
     for (size_t index = 0; index < kFolderSpecs.size(); ++index) {
         FolderRow row;
         row.spec = &kFolderSpecs[index];
-        if (context.demoMode) {
+        if (context.preview) {
+            row.defaultPath = JoinPath(L"C:\\Users\\Patrice", row.spec->label);
+            row.currentPath = index == 1 || index == 2
+                ? JoinPath(context.providers.googleDriveRoot, row.spec->label) : row.defaultPath;
+            row.redirectable = true;
+        } else if (context.demoMode) {
             row.currentPath = demoCurrent[index];
             row.defaultPath = demoDefault[index];
             row.redirectable = true;
@@ -579,33 +389,9 @@ void LoadRows(HWND dialog, DialogContext& context) {
         context.rows.push_back(row);
     }
 
-    for (FolderRow& row : context.rows) {
-        FillTargetCombo(dialog, context, row);
-        UpdateRowPreview(dialog, context, row);
-    }
 }
 
-void FillTransferCombo(HWND dialog) {
-    HWND combo = GetDlgItem(dialog, IDC_FOLDER_TRANSFER_MODE);
-    SendMessageW(combo, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(L"Copy files and keep the original content"));
-    SendMessageW(combo, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(L"Move files and remove the original content"));
-    SendMessageW(combo, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(L"Redirect only — no file transfer"));
-    SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(TransferChoice::Copy), 0);
-}
-
-TransferChoice ReadTransferChoice(HWND dialog) {
-    const LRESULT selection = SendDlgItemMessageW(dialog, IDC_FOLDER_TRANSFER_MODE,
-                                                   CB_GETCURSEL, 0, 0);
-    if (selection < 0 || selection > static_cast<LRESULT>(TransferChoice::Repoint)) {
-        return TransferChoice::Copy;
-    }
-    return static_cast<TransferChoice>(selection);
-}
-
-PlanProfile AnalyzePlan(const DialogContext& context) {
+PlanProfile AnalyzePlan(const FolderContext& context) {
     PlanProfile profile;
     for (const FolderRow& row : context.rows) {
         if (row.choice == TargetChoice::Keep) {
@@ -626,17 +412,15 @@ PlanProfile AnalyzePlan(const DialogContext& context) {
     return profile;
 }
 
-void UpdateTransferGuidance(HWND dialog, DialogContext& context, bool selectRecommendation) {
+void UpdateTransferGuidance(FolderContext& context, bool selectRecommendation) {
     const PlanProfile profile = AnalyzePlan(context);
-    HWND combo = GetDlgItem(dialog, IDC_FOLDER_TRANSFER_MODE);
-    const TransferChoice recommended = profile.hasMirroredCloudChanges ? TransferChoice::Repoint : TransferChoice::Copy;
-    if (context.pendingPlan.empty() && (selectRecommendation || !profile.hasChanges))
-        SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(recommended), 0);
-    if (!context.pendingPlan.empty()) SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(TransferChoice::Repoint), 0);
-    const TransferChoice selected = ReadTransferChoice(dialog);
+    const bool saved = !context.pendingPlan.empty();
+    const bool mixed = profile.hasMirroredCloudChanges && profile.hasOtherChanges;
+    const auto recommended = profile.hasMirroredCloudChanges ? TransferChoice::Repoint : TransferChoice::Copy;
+    if (saved) context.transfer = TransferChoice::Repoint;
+    else if (selectRecommendation || !profile.hasChanges) context.transfer = recommended;
+    context.canReview = (saved || profile.hasChanges) && !context.savedPlanInvalid && !mixed;
     context.selectedChanges = 0;
-    context.sideEffects = 0;
-    context.backupWillDisable = false;
     context.backupReleaseRequired = false;
     const bool backupActive = context.demoMode ? context.providers.simulateOneDriveBackupActive : OneDriveFolderBackupActive();
     for (size_t index = 0; index < context.rows.size(); ++index) {
@@ -647,78 +431,33 @@ void UpdateTransferGuidance(HWND dialog, DialogContext& context, bool selectReco
         context.backupReleaseRequired |= backupActive && NeedsOneDriveBackupDisable(index <= 2,
             row.currentPath, target, context.providers.oneDriveRoot, context.providers.googleDriveRoot);
     }
-    context.backupWillDisable = false; // Only selected folders are released by the user in OneDrive settings.
-    for (size_t index = 0; index < context.rows.size(); ++index) {
-        const FolderRow& row = context.rows[index];
-        if (FolderReturnsLocalAfterBackupRelease(context.backupWillDisable, index <= 2,
-            row.choice == TargetChoice::Keep, row.currentPath, context.providers.oneDriveRoot)) ++context.sideEffects;
-        UpdateRowPreview(dialog, context, row);
-    }
-    const std::wstring summary = std::to_wstring(context.selectedChanges) + L" selected change(s)" +
-        (context.sideEffects ? L" + " + std::to_wstring(context.sideEffects) + L" return(s) to local storage" : L"");
-    SetDlgItemTextW(dialog, IDC_FOLDER_SUMMARY, summary.c_str());
-    SetDlgItemTextW(dialog, IDOK, context.pendingPlan.empty() ? L"Review…" : L"Continue setup…");
-    EnableWindow(GetDlgItem(dialog, IDOK), (!context.pendingPlan.empty() || profile.hasChanges) && !context.savedPlanInvalid && !(profile.hasMirroredCloudChanges && profile.hasOtherChanges));
-    for (const auto& row : context.rows) EnableWindow(GetDlgItem(dialog, row.spec->targetControl), context.pendingPlan.empty());
-    if (!profile.hasChanges && context.pendingPlan.empty()) {
-        EnableWindow(combo, FALSE);
-        SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(TransferChoice::Copy), 0);
-        context.guidanceIsWarning = false;
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING,
-            context.providers.copyCompleted ? L"OneDrive → Google Drive copy finished. Choose folders to set up."
-                : context.providers.rootMirrorTaskDetected ? L"External synchronization detected. Its status and files have not been checked."
-                : L"Choose a destination to prepare a change.");
-        InvalidateRect(GetDlgItem(dialog, IDC_FOLDER_WARNING), nullptr, TRUE);
-        return;
-    }
-
-    EnableWindow(combo, context.pendingPlan.empty());
-    for (const auto& row : context.rows) EnableWindow(GetDlgItem(dialog, row.spec->targetControl), context.pendingPlan.empty());
-    if (context.backupReleaseRequired && selected != TransferChoice::Repoint) {
+    context.guidanceIsWarning = false;
+    if (saved) {
+        context.guidance = L"Continue setup resumes only the approved folders. Reset lets you discard the saved plan.";
+    } else if (!profile.hasChanges) {
+        context.guidance = context.providers.copyCompleted ? L"Copy finished. Choose folders to set up."
+            : context.providers.rootMirrorTaskDetected ? L"External synchronization detected. Its status and files have not been checked."
+            : L"Choose a new location to preview the change.";
+    } else if (mixed) {
         context.guidanceIsWarning = true;
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING,
-            L"Already copied? Choose Redirect only to use the existing destination, then stop backup for the selected folders.");
-        InvalidateRect(GetDlgItem(dialog, IDC_FOLDER_WARNING), nullptr, TRUE);
-        return;
-    }
-    if (profile.hasMirroredCloudChanges && profile.hasOtherChanges) {
+        context.guidance = L"Redirect the copied cloud folders first, then copy the other folders in a separate step.";
+    } else if (context.backupReleaseRequired && context.transfer != TransferChoice::Repoint) {
         context.guidanceIsWarning = true;
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING,
-            L"Mixed plan: redirect folders between clouds first, then copy the other folders separately.");
-        InvalidateRect(GetDlgItem(dialog, IDC_FOLDER_WARNING), nullptr, TRUE);
-        return;
-    }
-
-    if (!context.pendingPlan.empty()) {
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING, L"Saved setup: Continue setup confirms Windows locations and resumes only the approved folders. Refresh discards the plan.");
-        context.guidanceIsWarning = false;
-        return;
-    }
-    if (selected == TransferChoice::Repoint && profile.hasChanges) {
-        context.guidanceIsWarning = false;
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING,
-            L"Redirect only changes Windows folder locations. Files are not copied, downloaded, or checked.");
-        return;
-    }
-    context.guidanceIsWarning = selected != recommended;
-    if (profile.hasMirroredCloudChanges) {
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING,
-            selected == recommended
-                ? L"Copy finished: redirect only to the matching Google Drive folders without a file transfer."
-                : L"Copy finished: choose Redirect only to use the existing copy for this OneDrive → Google Drive change.");
+        context.guidance = L"OneDrive backup is active. If you already copied the files, choose Redirect only.";
+    } else if (context.transfer == TransferChoice::Repoint) {
+        context.guidance = L"Only Windows folder locations will change. Files will not be copied, downloaded or checked.";
+    } else if (profile.hasMirroredCloudChanges) {
+        context.guidanceIsWarning = true;
+        context.guidance = L"Copy finished. Choose Redirect only to use the existing Google Drive copy.";
     } else {
-        context.guidanceIsWarning = context.providers.rootMirrorTaskDetected || selected != recommended;
-        SetDlgItemTextW(dialog, IDC_FOLDER_WARNING,
-            context.providers.rootMirrorTaskDetected
-                ? L"Synchronization detected; files not checked. Copy is recommended; pause external synchronization first."
-                : selected == recommended
-                ? L"Recommendation applied: Copy, then check before removing the original content."
-                : L"Recommended: Copy and keep the original content until it has been checked.");
+        context.guidanceIsWarning = context.providers.rootMirrorTaskDetected || context.transfer != recommended;
+        context.guidance = context.providers.rootMirrorTaskDetected
+            ? L"Pause external synchronization first. Copy is recommended until you verify the files."
+            : context.transfer != recommended ? L"Move removes the originals. Copy is recommended until you verify the files." : L"";
     }
-    InvalidateRect(GetDlgItem(dialog, IDC_FOLDER_WARNING), nullptr, TRUE);
 }
 
-bool BuildOperations(const DialogContext& context, std::vector<FolderOperation>& operations,
+bool BuildOperations(const FolderContext& context, std::vector<FolderOperation>& operations,
                      std::wstring& error, const std::vector<FolderOperation>* approvedPlan = nullptr) {
     operations.clear();
     for (size_t index = 0; index < context.rows.size(); ++index) {
@@ -773,14 +512,14 @@ bool BuildOperations(const DialogContext& context, std::vector<FolderOperation>&
     return true;
 }
 
-bool PathTouchesCloud(const DialogContext& context, const std::wstring& path) {
+bool PathTouchesCloud(const FolderContext& context, const std::wstring& path) {
     return (!context.providers.oneDriveRoot.empty() &&
             PathIsWithin(path, context.providers.oneDriveRoot)) ||
            (!context.providers.googleDriveRoot.empty() &&
             PathIsWithin(path, context.providers.googleDriveRoot));
 }
 
-bool PlanNeedsOneDriveBackupDisable(const DialogContext& context,
+bool PlanNeedsOneDriveBackupDisable(const FolderContext& context,
                                     const std::vector<FolderOperation>& operations) {
     return std::any_of(operations.begin(), operations.end(),
         [&context](const FolderOperation& operation) {
@@ -793,13 +532,13 @@ bool PlanNeedsOneDriveBackupDisable(const DialogContext& context,
         });
 }
 
-bool IsOneDriveBackupActive(const DialogContext& context) {
+bool IsOneDriveBackupActive(const FolderContext& context) {
     return context.demoMode
         ? context.providers.simulateOneDriveBackupActive
         : OneDriveFolderBackupActive();
 }
 
-bool RefreshCurrentPaths(HWND dialog, DialogContext& context, std::wstring& error) {
+bool RefreshCurrentPaths(FolderContext& context, std::wstring& error) {
     for (FolderRow& row : context.rows) {
         std::wstring current;
         if (!ReadKnownFolderPath(*row.spec->id, KF_FLAG_DONT_VERIFY, current)) {
@@ -808,7 +547,6 @@ bool RefreshCurrentPaths(HWND dialog, DialogContext& context, std::wstring& erro
             return false;
         }
         row.currentPath = current;
-        UpdateRowPreview(dialog, context, row);
     }
     return true;
 }
@@ -831,7 +569,7 @@ std::wstring FolderWide(const std::string& value) {
     return text;
 }
 
-std::string FolderSetupIdentity(const DialogContext& context) {
+std::string FolderSetupIdentity(const FolderContext& context) {
     if (context.demoMode) return "demo-profile-and-accounts";
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
@@ -861,7 +599,7 @@ std::string FolderSetupIdentity(const DialogContext& context) {
 
 constexpr wchar_t kFolderRecoveryKey[] = L"Software\\CloudNav\\FolderSetup";
 
-bool SaveFolderRecovery(const DialogContext& context) {
+bool SaveFolderRecovery(const FolderContext& context) {
     if (context.demoMode) return true;
     nlohmann::json plan = nlohmann::json::array();
     for (const auto& item : context.pendingPlan) plan.push_back({{"row", item.rowIndex},
@@ -876,7 +614,7 @@ bool SaveFolderRecovery(const DialogContext& context) {
     return status == ERROR_SUCCESS;
 }
 
-void ClearFolderRecovery(DialogContext& context) {
+void ClearFolderRecovery(FolderContext& context) {
     if (!context.demoMode) RegDeleteKeyValueW(HKEY_CURRENT_USER, kFolderRecoveryKey, L"Pending");
     context.pendingPlan.clear();
     context.pendingIdentity.clear();
@@ -884,7 +622,7 @@ void ClearFolderRecovery(DialogContext& context) {
     context.pendingNeedsRelease = false;
 }
 
-void LoadFolderRecovery(HWND dialog, DialogContext& context) {
+void LoadFolderRecovery(FolderContext& context) {
     if (context.demoMode) return;
     std::wstring text;
     if (!ReadRegistryString(HKEY_CURRENT_USER, kFolderRecoveryKey, L"Pending", text)) return;
@@ -904,18 +642,16 @@ void LoadFolderRecovery(HWND dialog, DialogContext& context) {
         for (const auto& item : plan) {
             auto& row = context.rows[item.rowIndex];
             if (!PathEquals(row.currentPath, item.target)) { row.choice = TargetChoice::Custom; row.customPath = item.target; }
-            FillTargetCombo(dialog, context, row);
-            UpdateRowPreview(dialog, context, row);
         }
-        SendDlgItemMessageW(dialog, IDC_FOLDER_TRANSFER_MODE, CB_SETCURSEL, static_cast<WPARAM>(TransferChoice::Repoint), 0);
-        SetStatus(dialog, L"Saved setup restored. Review the current locations, then Continue setup.");
+        context.transfer = TransferChoice::Repoint;
+        SetStatus(context, L"Saved setup restored. Review the current locations, then Continue setup.");
     } catch (...) {
         context.savedPlanInvalid = true;
-        SetStatus(dialog, L"Saved setup cannot be used: accounts, mounted roots, or plan changed. Reconnect the original accounts, or Refresh to discard it.", true);
+        SetStatus(context, L"Saved setup cannot be used: accounts, mounted roots, or plan changed. Reconnect the original accounts, or Reset to discard it.", true);
     }
 }
 
-bool ShowOneDriveBackup(HWND dialog, DialogContext& context, bool& ready, std::wstring& error) {
+bool ShowOneDriveBackup(HWND dialog, FolderContext& context, bool& ready, std::wstring& error) {
     ready = true;
     unsigned selected = 0;
     for (const auto& item : context.pendingPlan) if (item.rowIndex <= 2) selected |= 1u << item.rowIndex;
@@ -927,9 +663,10 @@ bool ShowOneDriveBackup(HWND dialog, DialogContext& context, bool& ready, std::w
     }
     context.busy = true;
     context.cancelled = false;
-    for (int control : {IDOK, IDC_FOLDER_REFRESH, IDC_FOLDER_TRANSFER_MODE}) EnableWindow(GetDlgItem(dialog, control), FALSE);
-    for (const auto& row : context.rows) EnableWindow(GetDlgItem(dialog, row.spec->targetControl), FALSE);
-    SetDlgItemTextW(dialog, IDCANCEL, L"Cancel setup");
+    // The worker never touches the main window or UI state directly.
+    std::mutex progressLock;
+    std::wstring progress;
+    if (dialog) view::redraw(dialog);
     const auto valid = [&] {
         if (context.cancelled || FolderSetupIdentity(context) != context.pendingIdentity) return false;
         for (const auto& item : context.pendingPlan) {
@@ -942,18 +679,33 @@ bool ShowOneDriveBackup(HWND dialog, DialogContext& context, bool& ready, std::w
     BackupReadiness readiness = BackupReadiness::Unknown;
     auto task = std::async(std::launch::async, [&] {
         return OpenOneDriveBackupDialog(context.providers.oneDriveRoot, context.providers.oneDriveLabel,
-            selected, context.cancelled, valid, [&](const std::wstring& text) { SetDlgItemTextW(dialog, IDC_FOLDER_STATUS, text.c_str()); }, readiness, error);
+            selected, context.cancelled, valid, [&](const std::wstring& text) {
+                std::lock_guard<std::mutex> lock(progressLock);
+                progress = text;
+            }, readiness, error);
     });
     while (task.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        {
+            std::lock_guard<std::mutex> lock(progressLock);
+            if (!progress.empty()) {
+                SetStatus(context, progress);
+                progress.clear();
+                if (dialog) view::redraw(dialog);
+            }
+        }
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            if (!IsDialogMessageW(dialog, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
     const bool passed = task.get();
     context.busy = false;
-    SetDlgItemTextW(dialog, IDCANCEL, L"Close");
-    EnableWindow(GetDlgItem(dialog, IDC_FOLDER_REFRESH), TRUE);
+    if (dialog) view::redraw(dialog);
+    if (context.cancelled) {
+        error = L"Setup cancelled. The saved plan can be resumed.";
+        return false;
+    }
     ready = passed && readiness == BackupReadiness::Released;
     if (!passed || ready) SetForegroundWindow(dialog);
     if (!passed) return false;
@@ -963,11 +715,11 @@ bool ShowOneDriveBackup(HWND dialog, DialogContext& context, bool& ready, std::w
     return true;
 }
 
-bool PrepareOneDriveBackupForGoogle(HWND dialog, DialogContext& context,
+bool PrepareOneDriveBackupForGoogle(HWND dialog, FolderContext& context,
                                     std::vector<FolderOperation>& operations) {
     std::wstring error;
     if (context.savedPlanInvalid) {
-        SetStatus(dialog, L"Resolve or discard the saved setup before applying another plan.", true);
+        SetStatus(context, L"Resolve or discard the saved setup before applying another plan.", true);
         return false;
     }
     const auto identity = FolderSetupIdentity(context);
@@ -979,12 +731,12 @@ bool PrepareOneDriveBackupForGoogle(HWND dialog, DialogContext& context,
         });
         if (!cloudPlan) return true;
         if (!FolderRecoveryMatches(identity, identity, plan, context.providers.oneDriveRoot, context.providers.googleDriveRoot)) {
-            SetStatus(dialog, L"Select only matching OneDrive to Google Drive folders for this step. Check that both drives are available.", true);
+            SetStatus(context, L"Select only matching OneDrive to Google Drive folders for this step. Check that both drives are available.", true);
             return false;
         }
     } else if (!FolderRecoveryMatches(context.pendingIdentity, identity, plan,
         context.providers.oneDriveRoot, context.providers.googleDriveRoot)) {
-        SetStatus(dialog, L"Accounts or mounted folders changed. No redirection performed. Reopen this window after reconnecting.", true);
+        SetStatus(context, L"Accounts or mounted folders changed. No redirection performed. Reopen this window after reconnecting.", true);
         return false;
     }
     // Redirect only changes Windows locations. Never enumerate or read folder
@@ -995,7 +747,7 @@ bool PrepareOneDriveBackupForGoogle(HWND dialog, DialogContext& context,
         context.pendingNeedsRelease = PlanNeedsOneDriveBackupDisable(context, operations) && IsOneDriveBackupActive(context);
         if (!SaveFolderRecovery(context)) {
             context.pendingPlan.clear();
-            SetStatus(dialog, L"Unable to save the recovery plan. No redirection performed.", true);
+            SetStatus(context, L"Unable to save the recovery plan. No redirection performed.", true);
             return false;
         }
     }
@@ -1003,7 +755,6 @@ bool PrepareOneDriveBackupForGoogle(HWND dialog, DialogContext& context,
         auto& row = context.rows[item.rowIndex];
         row.choice = TargetChoice::Custom;
         row.customPath = item.target;
-        FillTargetCombo(dialog, context, row);
     }
     // Show OneDrive's backup dialog; the user makes all backup/retention choices.
     if (context.demoMode && context.pendingNeedsRelease) {
@@ -1011,13 +762,14 @@ bool PrepareOneDriveBackupForGoogle(HWND dialog, DialogContext& context,
             context.rows[item.rowIndex].currentPath = context.rows[item.rowIndex].defaultPath;
     } else if (!context.demoMode) {
         bool ready = false;
-        if (!ShowOneDriveBackup(dialog, context, ready, error) || !RefreshCurrentPaths(dialog, context, error)) {
-            SetStatus(dialog, error, true);
-            MessageBoxW(dialog, error.c_str(), L"CloudNav — folder setup paused", MB_OK | MB_ICONINFORMATION);
+        if (!ShowOneDriveBackup(dialog, context, ready, error) || !RefreshCurrentPaths(context, error)) {
+            SetStatus(context, error, true);
+            if (!context.cancelled)
+                MessageBoxW(dialog, error.c_str(), L"CloudNav — folder setup paused", MB_OK | MB_ICONINFORMATION);
             return false;
         }
         if (!ready) {
-            SetStatus(dialog, L"In OneDrive, stop backup for the selected folders and choose Only in OneDrive. Then click Continue setup.", false);
+            SetStatus(context, L"In OneDrive, stop backup for the selected folders and choose Only in OneDrive. Then click Continue setup.", false);
             return false;
         }
     }
@@ -1027,13 +779,13 @@ bool PrepareOneDriveBackupForGoogle(HWND dialog, DialogContext& context,
         const auto state = FolderRecoveryPosition(item, row.currentPath, row.defaultPath);
         if (state == FolderRecoveryState::Complete) continue;
         if (state == FolderRecoveryState::ChangedElsewhere) {
-            SetStatus(dialog, std::wstring(row.spec->label) + L" changed to an unexpected location. Saved plan kept; Refresh to review or discard it.", true);
+            SetStatus(context, std::wstring(row.spec->label) + L" changed to an unexpected location. Saved plan kept; Reset to review or discard it.", true);
             return false;
         }
         operations.push_back({item.rowIndex, row.currentPath, item.target});
     }
     if (FolderSetupIdentity(context) != identity) {
-        SetStatus(dialog, L"Accounts or mounted folders changed. Saved plan kept; no redirection performed.", true);
+        SetStatus(context, L"Accounts or mounted folders changed. Saved plan kept; no redirection performed.", true);
         return false;
     }
     return true;
@@ -1069,7 +821,7 @@ INT_PTR CALLBACK ReviewDialogProc(HWND dialog, UINT message, WPARAM wParam, LPAR
     return FALSE;
 }
 
-bool ConfirmOperations(HWND dialog, const DialogContext& context,
+bool ConfirmOperations(HWND dialog, const FolderContext& context,
                        const std::vector<FolderOperation>& operations,
                        TransferChoice transfer) {
     ReviewContext review;
@@ -1187,7 +939,7 @@ bool SetKnownFolderPathAndVerify(REFKNOWNFOLDERID id, const std::wstring& target
     return true;
 }
 
-bool RestoreRepointedFolders(const DialogContext& context,
+bool RestoreRepointedFolders(const FolderContext& context,
                              const std::vector<FolderOperation>& operations,
                              size_t attemptedCount) {
     bool restored = true;
@@ -1215,19 +967,17 @@ void NotifyKnownFolderChange() {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
 }
 
-void CommitRows(HWND dialog, DialogContext& context,
+void CommitRows(FolderContext& context,
                 const std::vector<FolderOperation>& operations) {
     for (const FolderOperation& operation : operations) {
         FolderRow& row = context.rows[operation.rowIndex];
         row.currentPath = operation.target;
         row.choice = TargetChoice::Keep;
         row.customPath.clear();
-        FillTargetCombo(dialog, context, row);
-        UpdateRowPreview(dialog, context, row);
     }
 }
 
-bool ApplyRepointOperations(HWND dialog, DialogContext& context,
+bool ApplyRepointOperations(HWND dialog, FolderContext& context,
                             const std::vector<FolderOperation>& operations) {
     for (const FolderOperation& operation : operations) {
         const FolderRow& row = context.rows[operation.rowIndex];
@@ -1235,8 +985,8 @@ bool ApplyRepointOperations(HWND dialog, DialogContext& context,
         if (!ReadKnownFolderPath(*row.spec->id, KF_FLAG_DONT_VERIFY, current) ||
             !PathEquals(current, operation.source)) {
             const std::wstring message = L"The location of " + std::wstring(row.spec->label) +
-                L" has changed since this window opened. Refresh before trying again.";
-            SetStatus(dialog, L"Check failed: refresh the locations.", true);
+                L" has changed since this window opened. Click Reset before trying again.";
+            SetStatus(context, L"Check failed: refresh the locations.", true);
             MessageBoxW(dialog, message.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
             return false;
         }
@@ -1253,10 +1003,10 @@ bool ApplyRepointOperations(HWND dialog, DialogContext& context,
                 std::wstring(row.spec->label) + L".\n\n" + FriendlyRedirectError(error);
             if (restored) {
                 message += L"\n\nCloudNav restored the locations used at the start of this redirection. Any OneDrive backup changes you made remain in effect. The saved setup can be resumed.";
-                SetStatus(dialog, L"Failed: no locations were changed.", true);
+                SetStatus(context, L"Failed: no locations were changed.", true);
             } else {
-                message += L"\n\nRollback is incomplete. Click Refresh before taking any further action.";
-                SetStatus(dialog, L"Failed: refresh to check the locations.", true);
+                message += L"\n\nRollback is incomplete. Click Reset before taking any further action.";
+                SetStatus(context, L"Failed: refresh to check the locations.", true);
                 context.changed = true;
             }
             MessageBoxW(dialog, message.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
@@ -1266,13 +1016,13 @@ bool ApplyRepointOperations(HWND dialog, DialogContext& context,
     }
 
     NotifyKnownFolderChange();
-    CommitRows(dialog, context, operations);
+    CommitRows(context, operations);
     context.changed = true;
-    SetStatus(dialog, std::to_wstring(completed) + L" location(s) redirected without file transfers.");
+    SetStatus(context, std::to_wstring(completed) + L" location(s) redirected without file transfers.");
     return true;
 }
 
-bool ApplyOperations(HWND dialog, DialogContext& context,
+bool ApplyOperations(HWND dialog, FolderContext& context,
                      const std::vector<FolderOperation>& operations,
                      TransferChoice transfer) {
     if (context.demoMode) {
@@ -1282,20 +1032,13 @@ bool ApplyOperations(HWND dialog, DialogContext& context,
                 L"Another Windows special folder still uses the same location. "
                 L"This can happen when OneDrive backup still protects this folder.\n\n"
                 L"CloudNav restored the previous locations: nothing changed.";
-            SetStatus(dialog, L"Failed: no locations were changed.", true);
+            SetStatus(context, L"Failed: no locations were changed.", true);
             MessageBoxW(dialog, message.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
             return false;
         }
-        for (const FolderOperation& operation : operations) {
-            FolderRow& row = context.rows[operation.rowIndex];
-            row.currentPath = operation.target;
-            row.choice = TargetChoice::Keep;
-            row.customPath.clear();
-            FillTargetCombo(dialog, context, row);
-            UpdateRowPreview(dialog, context, row);
-        }
+        CommitRows(context, operations);
         context.changed = true;
-        SetStatus(dialog, L"Test mode: redirections simulated successfully.");
+        SetStatus(context, L"Test mode: redirections simulated successfully.");
         return true;
     }
 
@@ -1303,12 +1046,12 @@ bool ApplyOperations(HWND dialog, DialogContext& context,
     for (const FolderOperation& operation : operations) {
         if (transfer == TransferChoice::Repoint && !PathIsDirectory(operation.target)) {
             error = L"The destination does not exist: " + operation.target;
-            SetStatus(dialog, L"Failed: a destination does not exist.", true);
+            SetStatus(context, L"Failed: a destination does not exist.", true);
             MessageBoxW(dialog, error.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
             return false;
         }
         if (!EnsureTargetDirectory(dialog, operation.target, error)) {
-            SetStatus(dialog, L"Failed: unable to prepare a destination.", true);
+            SetStatus(context, L"Failed: unable to prepare a destination.", true);
             const std::wstring message = L"Unable to create the destination:\n" +
                 operation.target + L"\n\n" + error;
             MessageBoxW(dialog, message.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
@@ -1324,7 +1067,7 @@ bool ApplyOperations(HWND dialog, DialogContext& context,
     const HRESULT createResult = CoCreateInstance(CLSID_KnownFolderManager, nullptr,
         CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&manager));
     if (FAILED(createResult) || !manager) {
-        SetStatus(dialog, L"The Windows folder manager is unavailable.", true);
+        SetStatus(context, L"The Windows folder manager is unavailable.", true);
         return false;
     }
 
@@ -1336,7 +1079,7 @@ bool ApplyOperations(HWND dialog, DialogContext& context,
             const std::wstring message = L"Windows cannot prepare " +
                 std::wstring(row.spec->label) + L".\n\n" + FriendlyRedirectError(error) +
                 L"\n\nNo locations were changed.";
-            SetStatus(dialog, L"Check failed: no locations changed.", true);
+            SetStatus(context, L"Check failed: no locations changed.", true);
             MessageBoxW(dialog, message.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
             return false;
         }
@@ -1351,7 +1094,7 @@ bool ApplyOperations(HWND dialog, DialogContext& context,
             const std::wstring message = L"Windows refused to change " +
                 std::wstring(row.spec->label) + L".\n\n" + FriendlyRedirectError(error) +
                 L"\n\n" + std::to_wstring(completed) + L" change(s) had already been completed.";
-            SetStatus(dialog, L"Transfer failed: see the displayed details.", true);
+            SetStatus(context, L"Transfer failed: see the displayed details.", true);
             MessageBoxW(dialog, message.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
             return false;
         }
@@ -1359,231 +1102,65 @@ bool ApplyOperations(HWND dialog, DialogContext& context,
         row.currentPath = operation.target;
         row.choice = TargetChoice::Keep;
         row.customPath.clear();
-        FillTargetCombo(dialog, context, row);
-        UpdateRowPreview(dialog, context, row);
     }
     manager->Release();
 
     NotifyKnownFolderChange();
     context.changed = true;
-    SetStatus(dialog, std::to_wstring(completed) + L" location(s) updated.");
+    SetStatus(context, std::to_wstring(completed) + L" location(s) updated.");
     return true;
 }
 
-void HandleTargetSelection(HWND dialog, DialogContext& context, int controlId) {
-    auto iterator = std::find_if(context.rows.begin(), context.rows.end(),
-        [controlId](const FolderRow& row) { return row.spec->targetControl == controlId; });
-    if (iterator == context.rows.end()) {
-        return;
-    }
-    FolderRow& row = *iterator;
-    const LRESULT selected = SendDlgItemMessageW(dialog, controlId, CB_GETCURSEL, 0, 0);
-    if (selected < 0 || selected > static_cast<LRESULT>(TargetChoice::Custom)) {
-        return;
-    }
-    const TargetChoice previous = row.choice;
-    row.choice = static_cast<TargetChoice>(selected);
-    if (row.choice == TargetChoice::OneDrive && context.providers.oneDriveRoot.empty()) {
-        MessageBoxW(dialog, L"OneDrive is not detected on this PC.", L"CloudNav",
+void ApplyPlan(HWND dialog, FolderContext& context) {
+    const PlanProfile profile = AnalyzePlan(context);
+    if (profile.hasMirroredCloudChanges && profile.hasOtherChanges) {
+        const std::wstring mixedPlanMessage =
+            L"This plan needs two separate operations. First apply folders "
+            L"between OneDrive and Google Drive using Redirect only, then the other "
+            L"folders using Copy.";
+        SetStatus(context, L"Apply this plan in two separate steps.", true);
+        MessageBoxW(dialog, mixedPlanMessage.c_str(), L"CloudNav",
                     MB_OK | MB_ICONINFORMATION);
-        row.choice = previous;
-    } else if (row.choice == TargetChoice::GoogleDrive && context.providers.googleDriveRoot.empty()) {
-        MessageBoxW(dialog, L"Choose the My Drive folder in the main window first.",
-                    L"CloudNav", MB_OK | MB_ICONINFORMATION);
-        row.choice = previous;
-    } else if (row.choice == TargetChoice::Custom) {
-        const std::wstring selectedPath = PickFolder(dialog,
-            L"Choose the new location for " + std::wstring(row.spec->label));
-        if (selectedPath.empty()) {
-            row.choice = previous;
+        return;
+    }
+    std::vector<FolderOperation> operations;
+    std::wstring error;
+    if (!BuildOperations(context, operations, error)) {
+        SetStatus(context, error, true);
+        MessageBoxW(dialog, error.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (operations.empty() && context.pendingPlan.empty()) {
+        SetStatus(context, L"No locations changed.");
+        return;
+    }
+    const TransferChoice transfer = context.transfer;
+    if (PlanNeedsOneDriveBackupDisable(context, operations) && IsOneDriveBackupActive(context) &&
+        transfer != TransferChoice::Repoint) {
+        SetStatus(context, L"Already copied? Choose Redirect only to use the existing copy.", true);
+        MessageBoxW(dialog,
+            L"OneDrive backup protects these folders. If you already copied them, choose Redirect only: "
+            L"CloudNav will use the existing destination without reading file contents. Otherwise use Synchronization first. No locations were changed.",
+            L"CloudNav — copy before redirecting", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (context.pendingPlan.empty() && !ConfirmOperations(dialog, context, operations, transfer)) {
+        SetStatus(context, L"Cancelled. Nothing was changed.");
+        return;
+    }
+    SetStatus(context, L"Applying folder changes…");
+    view::redraw(dialog);
+    if (transfer != TransferChoice::Repoint || PrepareOneDriveBackupForGoogle(dialog, context, operations)) {
+        if (operations.empty()) {
+            ClearFolderRecovery(context);
+            SetStatus(context, L"Windows locations checked: setup already complete.");
         } else {
-            row.customPath = selectedPath;
+            if (ApplyOperations(dialog, context, operations, transfer)) ClearFolderRecovery(context);
         }
     }
-    // Equivalent destinations stay outside the confirmed plan, including backup side effects.
-    if (row.choice != TargetChoice::Keep && PathEquals(row.currentPath, ResolveTarget(context, row))) {
-        row.choice = TargetChoice::Keep;
-        row.customPath.clear();
-    }
-    SendDlgItemMessageW(dialog, controlId, CB_SETCURSEL,
-                        static_cast<WPARAM>(row.choice), 0);
-    UpdateRowPreview(dialog, context, row);
-    UpdateTransferGuidance(dialog, context, true);
-    const std::wstring target = ResolveTarget(context, row);
-    SetStatus(dialog, row.choice == TargetChoice::Keep
-        ? L"No change for this folder."
-        : L"Planned destination: " + target, target.empty());
 }
 
-INT_PTR CALLBACK FolderDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-    case WM_INITDIALOG: {
-        auto* context = reinterpret_cast<DialogContext*>(lParam);
-        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(context));
-        context->theme.Initialize(dialog);
-        HINSTANCE instance = GetModuleHandleW(nullptr);
-        SendMessageW(dialog, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(
-            LoadImageW(instance, MAKEINTRESOURCEW(IDI_CLOUDNAV),
-                       IMAGE_ICON, 32, 32, LR_SHARED)));
-        SendMessageW(dialog, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(
-            LoadImageW(instance, MAKEINTRESOURCEW(IDI_CLOUDNAV),
-                       IMAGE_ICON, 16, 16, LR_SHARED)));
-        if (context->providers.copyCompleted && !context->demoMode &&
-            (context->providers.copyAccountBinding.empty() || context->providers.copyAccountBinding != CurrentCloudAccountBinding()))
-            context->providers.copyCompleted = false;
-        FillTransferCombo(dialog);
-        LoadRows(dialog, *context);
-        UpdateTransferGuidance(dialog, *context, true);
-        SetStatus(dialog, context->demoMode ? L"Test mode: no system changes." : L"Ready.");
-        LoadFolderRecovery(dialog, *context);
-        if (!context->pendingPlan.empty()) UpdateTransferGuidance(dialog, *context, false);
-        return TRUE;
-    }
-    case WM_COMMAND: {
-        DialogContext* context = GetContext(dialog);
-        if (!context) {
-            return FALSE;
-        }
-        const int controlId = LOWORD(wParam);
-        if (context->busy) {
-            if (controlId == IDCANCEL) context->cancelled = true;
-            return TRUE;
-        }
-        if (HIWORD(wParam) == CBN_SELCHANGE) {
-            if (controlId == IDC_FOLDER_TRANSFER_MODE) {
-                UpdateTransferGuidance(dialog, *context, false);
-                SetStatus(dialog, L"Transfer mode updated. Review the summary before applying.");
-                return TRUE;
-            }
-            HandleTargetSelection(dialog, *context, controlId);
-            return TRUE;
-        }
-        switch (controlId) {
-        case IDOK: {
-            const PlanProfile profile = AnalyzePlan(*context);
-            if (profile.hasMirroredCloudChanges && profile.hasOtherChanges) {
-                const std::wstring mixedPlanMessage =
-                    L"This plan needs two separate operations. First apply folders "
-                    L"between OneDrive and Google Drive using Redirect only, then the other "
-                    L"folders using Copy.";
-                SetStatus(dialog, L"Apply this plan in two separate steps.", true);
-                MessageBoxW(dialog, mixedPlanMessage.c_str(), L"CloudNav",
-                            MB_OK | MB_ICONINFORMATION);
-                return TRUE;
-            }
-            std::vector<FolderOperation> operations;
-            std::wstring error;
-            if (!BuildOperations(*context, operations, error)) {
-                SetStatus(dialog, error, true);
-                MessageBoxW(dialog, error.c_str(), L"CloudNav", MB_OK | MB_ICONERROR);
-                return TRUE;
-            }
-            if (operations.empty() && context->pendingPlan.empty()) {
-                SetStatus(dialog, L"No locations changed.");
-                return TRUE;
-            }
-            const TransferChoice transfer = ReadTransferChoice(dialog);
-            if (PlanNeedsOneDriveBackupDisable(*context, operations) && IsOneDriveBackupActive(*context) &&
-                transfer != TransferChoice::Repoint) {
-                SetStatus(dialog, L"Already copied? Choose Redirect only to use the existing copy.", true);
-                MessageBoxW(dialog,
-                    L"OneDrive backup protects these folders. If you already copied them, choose Redirect only: "
-                    L"CloudNav will use the existing destination without reading file contents. Otherwise use Transfer or sync files first. No locations were changed.",
-                    L"CloudNav — copy before redirecting", MB_OK | MB_ICONINFORMATION);
-                return TRUE;
-            }
-            if (context->pendingPlan.empty() && !ConfirmOperations(dialog, *context, operations, transfer)) {
-                SetStatus(dialog, L"Cancelled. Nothing was changed.");
-                return TRUE;
-            }
-            EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
-            SetStatus(dialog, L"Applying folder changes…");
-            if (transfer != TransferChoice::Repoint || PrepareOneDriveBackupForGoogle(dialog, *context, operations)) {
-                if (operations.empty()) {
-                    ClearFolderRecovery(*context);
-                    SetStatus(dialog, L"Windows locations checked: setup already complete.");
-                } else {
-                    if (ApplyOperations(dialog, *context, operations, transfer)) ClearFolderRecovery(*context);
-                }
-            }
-            UpdateTransferGuidance(dialog, *context, false);
-            return TRUE;
-        }
-        case IDC_FOLDER_REFRESH:
-            if ((!context->pendingPlan.empty() || context->savedPlanInvalid) && MessageBoxW(dialog,
-                L"Discard the saved setup plan and read the current Windows locations? Files and locations will not be changed.",
-                L"CloudNav — discard saved setup", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDOK) return TRUE;
-            ClearFolderRecovery(*context);
-            LoadRows(dialog, *context);
-            UpdateTransferGuidance(dialog, *context, true);
-            SetStatus(dialog, L"Emplacements relus depuis Windows.");
-            return TRUE;
-        case IDCANCEL:
-            EndDialog(dialog, context->changed ? IDOK : IDCANCEL);
-            return TRUE;
-        default:
-            break;
-        }
-        break;
-    }
-    case WM_CLOSE: {
-        DialogContext* context = GetContext(dialog);
-        if (context && context->busy) { context->cancelled = true; return TRUE; }
-        EndDialog(dialog, context && context->changed ? IDOK : IDCANCEL);
-        return TRUE;
-    }
-    case WM_CTLCOLORDLG:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORSTATIC: {
-        DialogContext* context = GetContext(dialog);
-        HDC dc = reinterpret_cast<HDC>(wParam);
-        HWND control = reinterpret_cast<HWND>(lParam);
-        COLORREF color = ui::Text;
-        if (control == GetDlgItem(dialog, IDC_FOLDER_STATUS)) {
-            color = context && context->statusIsError ? RGB(176, 32, 37) : ui::Muted;
-        } else if (control == GetDlgItem(dialog, IDC_FOLDER_WARNING)) {
-            color = context && context->guidanceIsWarning ? ui::Warning : ui::Muted;
-        } else if (context) {
-            for (const auto& row : context->rows) {
-                if (control == GetDlgItem(dialog, row.spec->pathControl + 2)) {
-                    const LONG_PTR state = GetWindowLongPtrW(control, GWLP_USERDATA);
-                    color = state == 2 ? ui::Warning : state == 1 ? ui::Accent : ui::Muted;
-                }
-            }
-        }
-        return context ? context->theme.Color(dc, color) : FALSE;
-    }
-    case WM_DRAWITEM: {
-        const DRAWITEMSTRUCT* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (!item || item->CtlType != ODT_STATIC) {
-            return FALSE;
-        }
-        DialogContext* context = GetContext(dialog);
-        FillRect(item->hDC, &item->rcItem, context ? context->theme.background : GetSysColorBrush(COLOR_WINDOW));
-        const ProviderIcon icon = static_cast<ProviderIcon>(
-            GetWindowLongPtrW(item->hwndItem, GWLP_USERDATA));
-        RECT iconBounds = item->rcItem;
-        const int pathControlId = PathControlForProvider(static_cast<int>(item->CtlID));
-        HWND pathControl = pathControlId && context
-            ? GetDlgItem(GetParent(item->hwndItem), pathControlId)
-            : nullptr;
-        const int textLineHeight = pathControl
-            ? TextLineHeight(pathControl, iconBounds.bottom - iconBounds.top)
-            : iconBounds.bottom - iconBounds.top;
-        if (context && icon == ProviderIcon::OneDrive) {
-            DrawProviderLogo(item->hDC, iconBounds, context->oneDriveLogo,
-                             context->oneDriveVisibleBounds, textLineHeight);
-        } else if (context && icon == ProviderIcon::GoogleDrive) {
-            DrawProviderLogo(item->hDC, iconBounds, context->googleDriveLogo,
-                             context->googleDriveVisibleBounds, textLineHeight);
-        }
-        return TRUE;
-    }
-    default:
-        break;
-    }
-    return FALSE;
-}
+#include "folder_view.h"
 
 }  // namespace
 
@@ -1681,7 +1258,7 @@ int RunFolderRedirectionSelfTest(const std::wstring& resultPath) {
             PathEquals(observedLocalDocuments, originalLocalDocuments);
     }
 
-    DialogContext wrongDestination;
+    FolderContext wrongDestination;
     wrongDestination.demoMode = true;
     wrongDestination.providers.oneDriveRoot = downloadsTarget;
     wrongDestination.providers.googleDriveRoot = documentsTarget;
@@ -1697,17 +1274,17 @@ int RunFolderRedirectionSelfTest(const std::wstring& resultPath) {
         KEY_ALL_ACCESS, nullptr, &secondUser, nullptr) == ERROR_SUCCESS;
     if (fixtures) {
         try {
-            DialogContext saved;
+            FolderContext saved;
             saved.providers.oneDriveRoot = downloadsTarget;
             saved.providers.googleDriveRoot = documentsTarget;
             saved.pendingPlan = {{1, downloadsTarget + L"\\Documents", documentsTarget + L"\\Documents"}};
             saved.pendingNeedsRelease = true;
             saved.pendingIdentity = FolderSetupIdentity(saved);
             const auto load = [&] {
-                auto restored = std::make_unique<DialogContext>();
+                auto restored = std::make_unique<FolderContext>();
                 restored->providers = saved.providers;
                 for (const auto& spec : kFolderSpecs) { FolderRow row; row.spec = &spec; restored->rows.push_back(row); }
-                LoadFolderRecovery(nullptr, *restored);
+                LoadFolderRecovery(*restored);
                 return restored;
             };
             recoveryPassed = RegOverridePredefKey(HKEY_CURRENT_USER, firstUser) == ERROR_SUCCESS && SaveFolderRecovery(saved);
@@ -1743,7 +1320,7 @@ int RunFolderRedirectionSelfTest(const std::wstring& resultPath) {
                 ready = handle != INVALID_HANDLE_VALUE && WriteFile(handle, contents.data(),
                     static_cast<DWORD>(contents.size()), &written, nullptr) && written == contents.size() && ready;
             }
-            DialogContext redirect;
+            FolderContext redirect;
             redirect.providers = saved.providers;
             for (const auto& spec : kFolderSpecs) {
                 FolderRow row;
@@ -1831,43 +1408,9 @@ int RunFolderRedirectionSelfTest(const std::wstring& resultPath) {
     return passed ? 0 : 1;
 }
 
-bool ShowFolderManagerDialog(HWND owner, HINSTANCE instance,
-                             const FolderProviders& providers, bool demoMode) {
-    DialogContext context;
-    context.providers = providers;
-    context.demoMode = demoMode;
-    ULONG_PTR gdiplusToken = 0;
-    Gdiplus::GdiplusStartupInput gdiplusInput;
-    const bool gdiplusStarted = Gdiplus::GdiplusStartup(
-        &gdiplusToken, &gdiplusInput, nullptr) == Gdiplus::Ok;
-    if (gdiplusStarted) {
-        context.oneDriveLogo = LoadPngResource(
-            instance, IDR_ONEDRIVE_LOGO, context.oneDriveLogoStream);
-        context.googleDriveLogo = LoadPngResource(
-            instance, IDR_GOOGLE_DRIVE_LOGO, context.googleDriveLogoStream);
-        context.oneDriveVisibleBounds = MeasureVisibleBounds(context.oneDriveLogo);
-        context.googleDriveVisibleBounds = MeasureVisibleBounds(context.googleDriveLogo);
-    }
-    const INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_FOLDER_MANAGER),
-                                            owner, FolderDialogProc,
-                                            reinterpret_cast<LPARAM>(&context));
-    delete context.oneDriveLogo;
-    delete context.googleDriveLogo;
-    if (context.oneDriveLogoStream) {
-        context.oneDriveLogoStream->Release();
-    }
-    if (context.googleDriveLogoStream) {
-        context.googleDriveLogoStream->Release();
-    }
-    if (gdiplusStarted) {
-        Gdiplus::GdiplusShutdown(gdiplusToken);
-    }
-    if (result == -1) {
-        MessageBoxW(owner, L"Unable to open the folder manager.",
-                    L"CloudNav", MB_OK | MB_ICONERROR);
-        return false;
-    }
-    return context.changed;
+std::unique_ptr<view::Page> CreateFolderPage(HWND owner, HINSTANCE,
+    const FolderProviders& providers, bool demo, bool preview) {
+    return std::make_unique<FolderPage>(owner, providers, demo, preview);
 }
 
 }  // namespace cloudnav

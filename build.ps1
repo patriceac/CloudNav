@@ -3,14 +3,15 @@ param(
     [ValidateSet('Release', 'Debug')]
     [string]$Configuration = 'Release',
     [string]$GoogleOAuthConfigPath = $env:CLOUDNAV_GOOGLE_OAUTH_CONFIG_PATH,
-    [string]$GoogleOAuthRemote = 'gdrive'
+    [string]$GoogleOAuthRemote = 'gdrive',
+    [string]$OutputDirectory = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sourceRoot = Join-Path $projectRoot 'src'
 $testRoot = Join-Path $projectRoot 'tests'
-$outputRoot = Join-Path $projectRoot "build\$Configuration"
+$outputRoot = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $projectRoot "build\$Configuration" }
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
 $generatedRoot = Join-Path $outputRoot 'generated'
@@ -106,7 +107,7 @@ $authFixtureOutput = Join-Path $outputRoot 'CloudNavAuthFixture.exe'
 
 $commands = @(
     "rc.exe /nologo /fo `"$resourceOutput`" `"$(Join-Path $sourceRoot 'CloudNav.rc')`"",
-    "cl.exe $compileOptions /Fe:`"$executableOutput`" `"$(Join-Path $sourceRoot 'CloudNav.cpp')`" `"$(Join-Path $sourceRoot 'folder_manager.cpp')`" `"$(Join-Path $sourceRoot 'onedrive_backup.cpp')`" `"$(Join-Path $sourceRoot 'migration.cpp')`" `"$(Join-Path $sourceRoot 'client_management.cpp')`" `"$resourceOutput`" $linkOptions",
+    "cl.exe $compileOptions /Fe:`"$executableOutput`" `"$(Join-Path $sourceRoot 'CloudNav.cpp')`" `"$(Join-Path $sourceRoot 'surface.cpp')`" `"$(Join-Path $sourceRoot 'activity.cpp')`" `"$(Join-Path $sourceRoot 'folder_manager.cpp')`" `"$(Join-Path $sourceRoot 'onedrive_backup.cpp')`" `"$(Join-Path $sourceRoot 'migration.cpp')`" `"$(Join-Path $sourceRoot 'client_management.cpp')`" `"$resourceOutput`" $linkOptions",
     "cl.exe $testCompileOptions /Fe:`"$testOutput`" `"$(Join-Path $testRoot 'LogicTests.cpp')`" /link /SUBSYSTEM:CONSOLE",
     "cl.exe $testCompileOptions /Fe:`"$windowPositionTestOutput`" `"$(Join-Path $testRoot 'WindowPositionIntegration.cpp')`" advapi32.lib user32.lib /link /SUBSYSTEM:CONSOLE",
     "cl.exe $testCompileOptions /Fe:`"$uiTestOutput`" `"$(Join-Path $testRoot 'UiIntegration.cpp')`" user32.lib /link /SUBSYSTEM:CONSOLE",

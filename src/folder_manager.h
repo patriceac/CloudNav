@@ -2,9 +2,11 @@
 
 #include <windows.h>
 
+#include <memory>
 #include <string>
 
 namespace cloudnav {
+namespace view { struct Page; }
 
 struct FolderProviders {
     std::wstring oneDriveLabel;
@@ -19,8 +21,8 @@ struct FolderProviders {
     bool simulateOneDriveBackupActive = false;
 };
 
-bool ShowFolderManagerDialog(HWND owner, HINSTANCE instance,
-                             const FolderProviders& providers, bool demoMode);
+std::unique_ptr<view::Page> CreateFolderPage(HWND owner, HINSTANCE instance,
+    const FolderProviders& providers, bool demo, bool preview);
 
 int RunFolderRedirectionSelfTest(const std::wstring& resultPath);
 

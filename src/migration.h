@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <memory>
 #include <string>
 
 struct CloudFolderHandoff {
@@ -10,11 +11,9 @@ struct CloudFolderHandoff {
 
 namespace cloudnav {
 
-enum class MigrationResult { Closed, ConfigureFolders, Synced };
-
-MigrationResult ShowMigrationDialog(HWND owner, HINSTANCE instance, bool demoMode,
-                                    const std::wstring& demoResultPath = {},
-                                    CloudFolderHandoff* handoff = nullptr, bool quickSync = false);
+namespace view { struct Page; }
+std::unique_ptr<view::Page> CreateSyncPage(HWND owner, HINSTANCE instance, bool demo,
+    const std::wstring& demoResult, bool quick, int preview);
 std::string CurrentCloudAccountBinding();
 int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments);
 int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath);

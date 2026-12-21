@@ -47,7 +47,12 @@
   },
   {
     "type": "click_control",
-    "name": "Copy",
+    "name": "Review & copy",
+    "timeoutMs": 10000
+  },
+  {
+    "type": "click_control",
+    "name": "Copy files",
     "timeoutMs": 10000
   },
   {
@@ -92,7 +97,7 @@
   },
   {
     "type": "click_control",
-    "name": "Set up folders\u2026",
+    "name": "Set up folders",
     "timeoutMs": 10000
   },
   {

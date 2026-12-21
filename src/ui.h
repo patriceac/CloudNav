@@ -14,26 +14,21 @@ namespace cloudnav::ui {
 
 constexpr COLORREF Background = RGB(248, 250, 252);
 constexpr COLORREF Text = RGB(30, 41, 59);
-constexpr COLORREF Muted = RGB(91, 101, 116);
-constexpr COLORREF Accent = RGB(0, 95, 184);
 constexpr COLORREF Warning = RGB(146, 64, 14);
 
 struct DialogTheme {
     HBRUSH background = CreateSolidBrush(Background);
     HFONT heading = nullptr;
-    HFONT bold = nullptr;
     DialogTheme() = default;
     DialogTheme(const DialogTheme&) = delete;
     ~DialogTheme() {
         DeleteObject(background);
         if (heading) DeleteObject(heading);
-        if (bold) DeleteObject(bold);
     }
     void Initialize(HWND dialog, int headingId = 0) {
         LOGFONTW font = {};
         GetObjectW(reinterpret_cast<HFONT>(SendMessageW(dialog, WM_GETFONT, 0, 0)), sizeof(font), &font);
         font.lfWeight = FW_SEMIBOLD;
-        bold = CreateFontIndirectW(&font);
         font.lfHeight = -MulDiv(14, static_cast<int>(GetDpiForWindow(dialog)), 72);
         heading = CreateFontIndirectW(&font);
         if (headingId) SendDlgItemMessageW(dialog, headingId, WM_SETFONT, reinterpret_cast<WPARAM>(heading), TRUE);
@@ -68,12 +63,12 @@ inline bool Confirm(HWND owner, const wchar_t* title, const wchar_t* instruction
 
 struct ProviderImages {
     ULONG_PTR token = 0;
-    IStream* streams[2] = {};
-    Gdiplus::Image* images[2] = {};
+    IStream* streams[3] = {};
+    Gdiplus::Image* images[3] = {};
     ProviderImages() = default;
     ProviderImages(const ProviderImages&) = delete;
     ~ProviderImages() {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             delete images[i];
             if (streams[i]) streams[i]->Release();
         }
@@ -83,8 +78,8 @@ struct ProviderImages {
         if (token) return;
         Gdiplus::GdiplusStartupInput input;
         if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) { token = 0; return; }
-        const int resources[] = {IDR_ONEDRIVE_LOGO, IDR_GOOGLE_DRIVE_LOGO};
-        for (int i = 0; i < 2; ++i) {
+        const int resources[] = {IDR_ONEDRIVE_LOGO, IDR_GOOGLE_DRIVE_LOGO, IDR_CLOUDNAV_LOGO};
+        for (int i = 0; i < 3; ++i) {
             HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(resources[i]), RT_RCDATA);
             if (!resource) continue;
             const DWORD size = SizeofResource(instance, resource);
@@ -101,19 +96,6 @@ struct ProviderImages {
             images[i] = Gdiplus::Image::FromStream(streams[i], FALSE);
             if (images[i] && images[i]->GetLastStatus() != Gdiplus::Ok) { delete images[i]; images[i] = nullptr; }
         }
-    }
-    void Draw(HDC dc, const RECT& rect, bool oneDrive) const {
-        auto* image = images[oneDrive ? 0 : 1];
-        if (!image || !image->GetWidth() || !image->GetHeight()) return;
-        Gdiplus::Graphics graphics(dc);
-        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        const float scale = (std::min)(static_cast<float>(rect.right - rect.left) / image->GetWidth(),
-                                       static_cast<float>(rect.bottom - rect.top) / image->GetHeight());
-        const int width = static_cast<int>(image->GetWidth() * scale);
-        const int height = static_cast<int>(image->GetHeight() * scale);
-        graphics.DrawImage(image, rect.left + (rect.right - rect.left - width) / 2,
-                           rect.top + (rect.bottom - rect.top - height) / 2, width, height);
     }
 };
 

@@ -119,8 +119,7 @@ ClientInstallation DetectClientInstallation(CloudClient client) {
     return DetectClientInstallations()[static_cast<size_t>(client)];
 }
 
-bool VerifyClientPublisher(const std::wstring& path, CloudClient client, std::wstring& error) {
-    if (!IsClientSetupExecutable(path, client)) { error = L"Unexpected client setup program. Nothing was launched."; return false; }
+static bool SignedByVendor(const std::wstring& path, CloudClient client, std::wstring& error) {
     WINTRUST_FILE_INFO file = {sizeof(file)};
     file.pcwszFilePath = path.c_str();
     WINTRUST_DATA trust = {sizeof(trust)};
@@ -147,6 +146,22 @@ bool VerifyClientPublisher(const std::wstring& path, CloudClient client, std::ws
     WinVerifyTrust(nullptr, &policy, &trust);
     if (!valid) error = L"The file does not have a trusted " + std::wstring(ClientName(client)) + L" publisher signature. Nothing was launched.";
     return valid;
+}
+
+bool VerifyClientPublisher(const std::wstring& path, CloudClient client, std::wstring& error) {
+    if (!IsClientSetupExecutable(path, client)) { error = L"Unexpected client setup program. Nothing was launched."; return false; }
+    return SignedByVendor(path,client,error);
+}
+
+std::wstring OneDriveStartupCommand() {
+    for (const wchar_t* root : {L"%LOCALAPPDATA%\\Microsoft\\OneDrive", L"%ProgramFiles%\\Microsoft OneDrive",
+                                L"%ProgramFiles(x86)%\\Microsoft OneDrive"}) {
+        const auto exe = Expand(root) + L"\\OneDrive.exe";
+        std::wstring error;
+        if (FileExists(exe) && SignedByVendor(exe, CloudClient::OneDrive, error))
+            return L"\"" + exe + L"\" /background";
+    }
+    return {};
 }
 
 void RemoveClientDownload(const std::wstring& path) {

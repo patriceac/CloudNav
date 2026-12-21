@@ -11,6 +11,8 @@
 #include "AuthLogicTests.h"
 #include "TransferProgressTests.h"
 #include "FolderRecoveryTests.h"
+#include "SyncViewTests.h"
+#include "ActivityTests.h"
 
 int wmain() {
     assert(cloudnav::SelectMyDriveTarget(L"A:\\owned", L"B:\\saved", {L"C:\\detected"}) == L"A:\\owned");
@@ -23,6 +25,8 @@ int wmain() {
     assert(cloudnav::CanChangeNavigationVisibility(false, true));
     assert(cloudnav::CanChangeNavigationVisibility(true, false));
     RunSyncLogicTests();
+    cloudnav::RunSyncViewTests();
+    TestActivity();
     TestTransferProgress();
     TestFolderRecovery();
     TestClientManagementLogic();

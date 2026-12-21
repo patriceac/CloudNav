@@ -5,7 +5,7 @@
   },
   {
     "type": "click_control",
-    "name": "Personal folders…",
+    "name": "Personal folders",
     "timeoutMs": 10000
   },
   {
@@ -14,7 +14,7 @@
   },
   {
     "type": "click_control",
-    "name": "Review…",
+    "name": "Review changes",
     "timeoutMs": 10000
   },
   {
@@ -53,7 +53,7 @@
   },
   {
     "type": "click_control",
-    "name": "Close",
+    "name": "Dashboard",
     "timeoutMs": 10000
   },
   {

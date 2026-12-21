@@ -10,6 +10,7 @@
 #include <shobjidl.h>
 #include <tlhelp32.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <vector>
 #include <thread>
 #include <memory>
+#include <optional>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -30,11 +32,14 @@
 #include "resource.h"
 #include "version.h"
 #include "ui.h"
+#include "activity.h"
+#include "surface.h"
 #include "client_management.h"
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
@@ -50,24 +55,12 @@ constexpr wchar_t kOneDrivePersonalClsid[] = L"{018D5C66-4533-4307-9B53-224DE2ED
 constexpr wchar_t kFolderInstanceClsid[] = L"{0E5AAE11-A475-4c5b-AB00-C66DE400274E}";
 constexpr DWORD kCloudSortOrder = 0x42;  // Documented cloud-provider order; Windows 11 still groups third parties below Favorites.
 
-constexpr int IDC_MY_DRIVE = 1001;
-constexpr int IDC_ONEDRIVE = 1003;
-constexpr int IDC_GOOGLE_DRIVE = 1004;
-constexpr int IDC_REFRESH = 1005;
-constexpr int IDC_APPLY = 1006;
-constexpr int IDC_PERSONAL_FOLDERS = 1007;
-constexpr int IDC_DISABLE_ONEDRIVE_STARTUP = 1008;
-constexpr int IDC_UNINSTALL_ONEDRIVE = 1009;
-constexpr int IDC_MIGRATE_CLOUD = 1010;
-constexpr int IDC_FULL_SYNC = 1021;
-constexpr int IDC_INSTALL_ONEDRIVE = 1014;
-constexpr int IDC_INSTALL_GOOGLE = 1015;
-constexpr int IDC_UNINSTALL_GOOGLE = 1016;
 constexpr UINT WM_CLIENT_DOWNLOAD = WM_APP + 40;
 constexpr UINT WM_STATE_COMPLETE = WM_APP + 41;
 constexpr UINT_PTR kClientProcessTimer = 40;
-constexpr int kMainClientWidthDip = 740;
-constexpr int kMainClientHeightDip = 692;
+constexpr UINT WM_OPEN_FOLDERS = WM_APP + 42, WM_REFRESH_STATE = WM_APP + 43, WM_ACTIVITY = WM_APP + 44;
+constexpr UINT_PTR kActivityTimer = 41;
+constexpr int kDesignWidth = 1536, kDesignHeight = 1024;
 
 struct OneDriveInfo {
     std::wstring clsid;
@@ -102,47 +95,17 @@ struct AppState {
 
 HINSTANCE g_instance = nullptr;
 HWND g_window = nullptr;
-HWND g_title = nullptr;
-HWND g_subtitle = nullptr;
-HWND g_sectionTitle = nullptr;
-HWND g_myDrive = nullptr;
-HWND g_myDriveDetail = nullptr;
-HWND g_oneDrive = nullptr;
-HWND g_oneDriveDetail = nullptr;
-HWND g_oneDriveSafety = nullptr;
-HWND g_disableOneDriveStartup = nullptr;
-HWND g_uninstallOneDrive = nullptr;
-HWND g_googleDrive = nullptr;
-HWND g_googleDriveDetail = nullptr;
-HWND g_personalFolders = nullptr;
-HWND g_personalFoldersDetail = nullptr;
-HWND g_migrateCloud = nullptr;
-HWND g_fullSync = nullptr;
-HWND g_migrateCloudDetail = nullptr;
-HWND g_explanation = nullptr;
-HWND g_status = nullptr;
-HWND g_refresh = nullptr;
-HWND g_apply = nullptr;
-HWND g_foldersSection = nullptr;
-HWND g_migrationSection = nullptr;
-HWND g_oneDriveSection = nullptr;
-HWND g_startupDetail = nullptr;
-HWND g_installOneDrive = nullptr;
-HWND g_installGoogle = nullptr;
-HWND g_uninstallGoogle = nullptr;
-HWND g_googleSection = nullptr;
-HWND g_googleClientDetail = nullptr;
-HWND g_googleSafety = nullptr;
-HWND g_providerIcons[3] = {};
-cloudnav::ui::ProviderImages g_providerImages;
-std::wstring g_chosenMyDrivePath;
-void UpdateVisibilityPending();
-HFONT g_titleFont = nullptr;
-HFONT g_bodyFont = nullptr;
-HFONT g_bodyBoldFont = nullptr;
-HFONT g_smallFont = nullptr;
-HBRUSH g_backgroundBrush = nullptr;
-UINT g_uiDpi = USER_DEFAULT_SCREEN_DPI;
+using cloudnav::view::Tab;
+Tab g_tab = Tab::Dashboard, g_firstTab = Tab::Dashboard;
+std::unique_ptr<cloudnav::view::Page> g_page;
+cloudnav::DashboardActivity g_activity;
+std::thread g_activityThread;
+std::array<bool,3> g_visibility{};
+std::wstring g_status;
+bool g_history = false, g_folderPreview = false, g_fixture = false;
+int g_syncPreview = 0, g_historyOffset = 0;
+std::optional<CloudFolderHandoff> g_handoff;
+std::optional<Tab> g_pendingTab;
 AppState g_state;
 bool g_demoMode = false;
 bool g_demoPlan = false;
@@ -151,7 +114,6 @@ bool g_demoSafeOneDriveActions = false;
 bool g_demoMigration = false;
 std::wstring g_demoMigrationResult;
 bool g_statusIsError = false;
-bool g_oneDriveBlocked = false;
 bool g_demoClientsMissing = false;
 bool g_demoClientFailure = false;
 bool g_demoClientUnknownRoots = false;
@@ -160,7 +122,7 @@ bool g_stateBusy = false;
 bool g_stateReady = false;
 bool g_closeAfterState = false;
 std::thread g_stateThread;
-struct StateResult { AppState state; bool available = false; bool error = false; std::wstring message; };
+struct StateResult { AppState state; cloudnav::DashboardActivity activity; bool available = false; bool error = false; std::wstring message; };
 bool g_clientDownloading = false;
 bool g_closeAfterDownload = false;
 std::atomic_bool g_cancelClientDownload{false};
@@ -343,7 +305,7 @@ void RestoreWindowPosition(HWND window) {
 }
 
 void SaveWindowPosition(HWND window) {
-    if (!window || IsIconic(window)) {
+    if (!window || g_fixture || IsIconic(window) || IsZoomed(window)) {
         return;
     }
     RECT windowRect = {};
@@ -674,7 +636,10 @@ AppState DetectState() {
         demo.oneDriveClient = {true, true, demo.oneDriveUninstaller, L"/uninstall"};
         demo.googleClient = {true, true, L"C:\\Program Files\\Google\\Drive File Stream\\130.0.2.0\\uninstall.exe", L""};
         demo.googleRootsKnown = true;
-        if (!g_demoSafeOneDriveActions) {
+        if (g_fixture) {
+            demo.oneDrive.label = L"Personal";
+            demo.googlePersonalFolders.names = {L"Documents", L"Pictures"};
+        } else if (!g_demoSafeOneDriveActions) {
             demo.oneDrivePersonalFolders = {L"Documents", L"Pictures"};
             demo.googlePersonalFolders.names = {L"Music"};
         }
@@ -733,7 +698,7 @@ std::wstring GoogleDriveLabel(const AppState& state) {
     if (!state.googleDriveLetter) {
         return L"Google Drive (not detected)";
     }
-    std::wstring label = L"Google Drive — drive ";
+    std::wstring label = L"Google Drive — Drive ";
     label.push_back(state.googleDriveLetter);
     label += L":";
     return label;
@@ -747,15 +712,10 @@ std::wstring GoogleDriveDetail(const AppState& state) {
     return L"Show the virtual drive in File Explorer; files remain accessible when hidden.";
 }
 
-void SetControlFont(HWND control, HFONT font) {
-    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-}
-
 void ShowStatus(const std::wstring& message, bool error = false) {
     g_statusIsError = error;
-    SetWindowTextW(g_status, message.c_str());
-    InvalidateRect(g_status, nullptr, TRUE);
-    UpdateWindow(g_status);
+    g_status = message;
+    cloudnav::view::redraw(g_window);
 }
 
 std::wstring JoinFolderNames(const std::vector<std::wstring>& names) {
@@ -770,113 +730,13 @@ std::wstring JoinFolderNames(const std::vector<std::wstring>& names) {
 }
 
 void UpdateControlsFromState() {
-    g_chosenMyDrivePath = g_state.myDrivePath;
-    const std::wstring myDetail = g_state.myDrivePath.empty()
-        ? L"My Drive is unavailable or ambiguous. Connect one Drive account, then Refresh."
-        : g_state.myDrivePath;
-    SetWindowTextW(g_myDriveDetail, myDetail.c_str());
-    SetWindowTextW(g_myDrive, g_state.googleClient.installed ? L"Google Drive — My Drive folder" : L"My Drive — local folder");
-    EnableWindow(g_myDrive, cloudnav::CanChangeNavigationVisibility(!g_state.myDrivePath.empty(), g_state.myDriveVisible));
-    Button_SetCheck(g_myDrive, g_state.myDriveVisible ? BST_CHECKED : BST_UNCHECKED);
+    g_visibility = {g_state.myDriveVisible, g_state.googleDriveVisible, g_state.oneDrive.visible};
+    cloudnav::view::redraw(g_window);
+}
 
-    const bool oneDriveAvailable = cloudnav::IsCloudNavigationAvailable(g_state.oneDriveClient.installed,
-        g_state.oneDriveClient.detectionComplete, g_state.oneDrive.detected, g_state.oneDriveFolderAvailable);
-    if (oneDriveAvailable) {
-        SetWindowTextW(g_oneDrive, cloudnav::ProviderAccountLabel(L"OneDrive", g_state.oneDrive.label).c_str());
-        std::wstring detail = g_state.oneDrive.path.empty()
-            ? L"OneDrive account detected."
-            : g_state.oneDrive.path;
-        const std::wstring startup = g_state.oneDriveAutoStart
-            ? L"Automatic startup enabled"
-            : L"Automatic startup disabled";
-        SetWindowTextW(g_startupDetail, startup.c_str());
-        SetWindowTextW(g_oneDriveDetail, detail.c_str());
-        EnableWindow(g_oneDrive, TRUE);
-        Button_SetCheck(g_oneDrive, g_state.oneDrive.visible ? BST_CHECKED : BST_UNCHECKED);
-    } else {
-        const wchar_t* reason = !g_state.oneDriveClient.detectionComplete ? L"OneDrive (availability unknown)" :
-            !g_state.oneDriveClient.installed ? L"OneDrive (not installed)" :
-            !g_state.oneDrive.detected ? L"OneDrive (no account connected)" : L"OneDrive (folder unavailable)";
-        SetWindowTextW(g_oneDrive, reason);
-        SetWindowTextW(g_startupDetail, L"Client not detected");
-        const std::wstring detail = g_state.oneDrive.visible ? L"Unavailable saved entry. Uncheck to remove it from File Explorer." :
-            g_state.oneDriveFolderAvailable ? L"Local folder remains: " + g_state.oneDrive.path :
-            L"No available OneDrive folder to show in File Explorer.";
-        SetWindowTextW(g_oneDriveDetail, detail.c_str());
-        EnableWindow(g_oneDrive, cloudnav::CanChangeNavigationVisibility(false, g_state.oneDrive.visible));
-        Button_SetCheck(g_oneDrive, g_state.oneDrive.visible ? BST_CHECKED : BST_UNCHECKED);
-    }
-
-    const bool anyPersonalFolderUsesOneDrive = !g_state.oneDrivePersonalFolders.empty();
-    const auto oneDriveActions = cloudnav::AvailableClientActions(g_state.oneDriveClient,
-        !g_state.oneDrive.path.empty(), g_state.personalFolderScanComplete, anyPersonalFolderUsesOneDrive, ClientBusy());
-    const bool canDetach = g_state.oneDriveClient.detectionComplete && !ClientBusy() && cloudnav::CanDetachOneDrive(
-        g_state.oneDriveClient.installed, !g_state.oneDrive.path.empty(), g_state.personalFolderScanComplete, anyPersonalFolderUsesOneDrive);
-    g_oneDriveBlocked = g_state.oneDriveClient.installed &&
-        (anyPersonalFolderUsesOneDrive || !g_state.personalFolderScanComplete ||
-         g_state.oneDrive.path.empty());
-    if (!g_state.oneDrivePersonalFolders.empty()) {
-        const std::wstring warning = L"Used by: " +
-            JoinFolderNames(g_state.oneDrivePersonalFolders) +
-            L". Move these folders before disabling startup or uninstalling.";
-        SetWindowTextW(g_oneDriveSafety, warning.c_str());
-    } else if (g_oneDriveBlocked) {
-        SetWindowTextW(g_oneDriveSafety,
-            L"⚠ Unable to check all personal folders; OneDrive actions are blocked.");
-    } else if (g_state.oneDriveClient.installed) {
-        SetWindowTextW(g_oneDriveSafety,
-            L"None of the six managed personal folders uses OneDrive. Other folders have not been checked.");
-    } else {
-        SetWindowTextW(g_oneDriveSafety, L"");
-    }
-    EnableWindow(g_disableOneDriveStartup,
-                 canDetach && g_state.oneDriveAutoStart ? TRUE : FALSE);
-    EnableWindow(g_uninstallOneDrive,
-                 canDetach && !g_state.oneDriveUninstaller.empty() ? TRUE : FALSE);
-    ShowWindow(g_installOneDrive, !g_state.oneDriveClient.installed ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_uninstallOneDrive, g_state.oneDriveClient.installed ? SW_SHOW : SW_HIDE);
-    EnableWindow(g_installOneDrive, oneDriveActions.install || (g_clientDownloading && g_activeClient == cloudnav::CloudClient::OneDrive));
-    SetWindowTextW(g_installOneDrive, g_clientDownloading && g_activeClient == cloudnav::CloudClient::OneDrive ? L"Cancel download" : L"Install OneDrive");
-    const std::wstring oneDriveStatus = !g_state.oneDriveClient.detectionComplete ? L"Installation status unavailable" :
-        !g_state.oneDriveClient.installed ? L"Not installed" :
-        g_state.oneDriveAutoStart ? L"Installed · Automatic startup enabled" : L"Installed · Automatic startup disabled";
-    SetWindowTextW(g_startupDetail, oneDriveStatus.c_str());
-    if (g_state.oneDriveClient.installed && g_state.oneDriveClient.uninstallExecutable.empty())
-        SetWindowTextW(g_oneDriveSafety, L"Uninstaller not found. Repair or remove the client using Windows Installed apps.");
-    InvalidateRect(g_oneDriveSafety, nullptr, TRUE);
-
-    const auto googleActions = cloudnav::AvailableClientActions(g_state.googleClient, g_state.googleRootsKnown,
-        g_state.googlePersonalFolders.complete, !g_state.googlePersonalFolders.names.empty(), ClientBusy());
-    ShowWindow(g_installGoogle, !g_state.googleClient.installed ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_uninstallGoogle, g_state.googleClient.installed ? SW_SHOW : SW_HIDE);
-    EnableWindow(g_installGoogle, googleActions.install || (g_clientDownloading && g_activeClient == cloudnav::CloudClient::GoogleDrive));
-    SetWindowTextW(g_installGoogle, g_clientDownloading && g_activeClient == cloudnav::CloudClient::GoogleDrive ? L"Cancel download" : L"Install Google Drive");
-    EnableWindow(g_uninstallGoogle, googleActions.uninstall);
-    SetWindowTextW(g_googleClientDetail, !g_state.googleClient.detectionComplete ? L"Installation status unavailable" :
-        g_state.googleClient.installed ? L"Installed" : L"Not installed");
-    const std::wstring googleSafety = !g_state.googleClient.installed ? L"" :
-        !g_state.googlePersonalFolders.names.empty() ? L"Used by: " + JoinFolderNames(g_state.googlePersonalFolders.names) + L". Move these folders before uninstalling." :
-        !g_state.googleRootsKnown ? L"Folder locations unknown. Start Google Drive and choose its My Drive folder before uninstalling." :
-        !g_state.googlePersonalFolders.complete ? L"Unable to check all personal folders. Uninstall is blocked." :
-        g_state.googleClient.uninstallExecutable.empty() ? L"Uninstaller not found. Repair or remove the client using Windows Installed apps." :
-        L"None of the six managed personal folders uses the detected Google Drive locations. Other folders have not been checked.";
-    SetWindowTextW(g_googleSafety, googleSafety.c_str());
-
-    SetWindowTextW(g_googleDrive, GoogleDriveLabel(g_state).c_str());
-    SetWindowTextW(g_googleDriveDetail, GoogleDriveDetail(g_state).c_str());
-    EnableWindow(g_googleDrive, g_state.googleDriveLetter != 0);
-    Button_SetCheck(g_googleDrive, g_state.googleDriveVisible ? BST_CHECKED : BST_UNCHECKED);
-    UpdateVisibilityPending();
-    for (HWND control : {g_personalFolders, g_migrateCloud, g_fullSync, g_refresh}) EnableWindow(control, !ClientBusy());
-    if (ClientBusy() || !g_stateReady) {
-        for (HWND control : {g_apply, g_myDrive, g_oneDrive, g_googleDrive, g_installOneDrive,
-            g_installGoogle, g_uninstallOneDrive, g_uninstallGoogle, g_disableOneDriveStartup, g_personalFolders})
-            EnableWindow(control, FALSE);
-    }
-    if (!g_stateReady) {
-        for (HWND label : {g_myDriveDetail, g_oneDriveDetail, g_googleDriveDetail, g_startupDetail, g_googleClientDetail})
-            SetWindowTextW(label, L"Checking this PC…");
-    }
+bool VisibilityPending() {
+    return g_stateReady && (g_visibility[0] != g_state.myDriveVisible ||
+        g_visibility[1] != g_state.googleDriveVisible || g_visibility[2] != g_state.oneDrive.visible);
 }
 
 bool VerifyOneDriveActionGuard() {
@@ -902,30 +762,27 @@ bool VerifyOneDriveActionGuard() {
     return true;
 }
 
-void DisableOneDriveStartup() {
-    if (!VerifyOneDriveActionGuard()) {
-        return;
-    }
+void ToggleOneDriveStartup() {
+    if (ClientBusy()) return;
+    const bool enable = !g_state.oneDriveAutoStart;
+    if (!enable && !VerifyOneDriveActionGuard()) return;
     if (g_demoMode) {
-        g_state.oneDriveAutoStart = false;
-        UpdateControlsFromState();
-        ShowStatus(L"Test mode: startup disabled; OneDrive would remain active.");
+        g_state.oneDriveAutoStart = enable;
+        ShowStatus(enable ? L"Test mode: startup enabled." : L"Test mode: startup disabled.");
         return;
     }
-    const LSTATUS status = DeleteRegistryValue(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"OneDrive");
-    if (status != ERROR_SUCCESS) {
-        ShowStatus(L"Unable to disable OneDrive startup: " +
-                   FormatWindowsError(status), true);
+    const auto command = enable ? cloudnav::OneDriveStartupCommand() : L"";
+    if (enable && command.empty()) {
+        ShowStatus(L"Could not verify the installed OneDrive app.", true);
         return;
     }
+    const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const auto result = enable ? WriteRegistryString(HKEY_CURRENT_USER,key,L"OneDrive",command)
+        : DeleteRegistryValue(HKEY_CURRENT_USER,key,L"OneDrive");
     g_state.oneDriveAutoStart = DetectOneDriveAutoStart();
-    UpdateControlsFromState();
-    ShowStatus(g_state.oneDriveAutoStart
-        ? L"OneDrive is still configured to start automatically."
-        : L"Startup disabled; OneDrive remains active for this session.",
-        g_state.oneDriveAutoStart);
+    const bool ok = result == ERROR_SUCCESS && g_state.oneDriveAutoStart == enable;
+    ShowStatus(!ok ? L"Could not update OneDrive startup." : enable ?
+        L"OneDrive will start at sign-in." : L"Startup disabled. OneDrive remains active for this session.", !ok);
 }
 
 bool LaunchClientProgram(cloudnav::CloudClient client, const std::wstring& executable,
@@ -1404,6 +1261,7 @@ void StartStateWork(std::function<void(StateResult&)> operation = {}, const wcha
             if (g_demoSlowDetection) Sleep(2000);
             if (operation) operation(*result);
             result->state = DetectState();
+            result->activity = cloudnav::ReadActivity(g_demoMode);
             result->available = true;
             if (result->message.empty()) result->message = L"Status refreshed from this PC.";
         } catch (...) { result->error = true; result->message = L"Unable to check this PC. Try Refresh again."; }
@@ -1413,16 +1271,12 @@ void StartStateWork(std::function<void(StateResult&)> operation = {}, const wcha
 }
 
 void ApplySelections() {
-    bool showMyDrive = Button_GetCheck(g_myDrive) == BST_CHECKED;
-    const bool showOneDrive = Button_GetCheck(g_oneDrive) == BST_CHECKED;
-    const bool showGoogleDrive = Button_GetCheck(g_googleDrive) == BST_CHECKED;
-
-    if (showMyDrive && g_chosenMyDrivePath.empty()) {
+    if (!VisibilityPending() || ClientBusy()) return;
+    const auto [showMyDrive,showGoogleDrive,showOneDrive] = g_visibility;
+    if (showMyDrive && !g_state.myDriveVisible && g_state.myDrivePath.empty()) {
         ShowStatus(L"My Drive folder is unavailable. Start Google Drive, then Refresh.", true);
         return;
     }
-
-    if (!IsWindowEnabled(g_apply)) return;
     if (showOneDrive && !g_state.oneDrive.visible && !cloudnav::IsCloudNavigationAvailable(
         g_state.oneDriveClient.installed, g_state.oneDriveClient.detectionComplete,
         g_state.oneDrive.detected, g_state.oneDriveFolderAvailable)) {
@@ -1430,16 +1284,15 @@ void ApplySelections() {
         return;
     }
     if (g_demoMode) {
-        g_state.myDrivePath = g_chosenMyDrivePath;
         g_state.myDriveVisible = showMyDrive;
         g_state.oneDrive.visible = showOneDrive;
         g_state.googleDriveVisible = showGoogleDrive;
-        UpdateVisibilityPending();
+        UpdateControlsFromState();
         ShowStatus(L"Test mode: visibility changes simulated successfully.");
         return;
     }
 
-    const auto myDrivePath = g_chosenMyDrivePath;
+    const auto myDrivePath = g_state.myDrivePath;
     const auto oneDriveClsid = g_state.oneDrive.detected && showOneDrive != g_state.oneDrive.visible ? g_state.oneDrive.clsid : L"";
     const auto letter = g_state.googleDriveLetter;
     StartStateWork([=](StateResult& result) {
@@ -1460,198 +1313,55 @@ void RefreshState() {
     ShowStatus(L"Status refreshed from this PC.");
 }
 
-int ScaleDip(int value, UINT dpi) {
-    return MulDiv(value, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI);
+#include "home_view.h"
+
+void DrawWindow(HWND window,HDC dc) {
+    paintWindow(window, dc, g_tab, [](Tab tab){ Navigate(tab); }, [](Canvas& c) {
+        if (g_history) History(c);
+        else if (g_page) g_page->paint(c);
+        else if (g_tab == Tab::Settings) Settings(c);
+        else Dashboard(c);
+    });
 }
 
-void MoveControl(HWND control, int x, int y, int width, int height, UINT dpi) {
-    if (control) {
-        MoveWindow(control, ScaleDip(x, dpi), ScaleDip(y, dpi),
-                   ScaleDip(width, dpi), ScaleDip(height, dpi), TRUE);
-    }
-}
-
-HFONT CreateUiFont(int pointSize, int weight, UINT dpi);
-void RecreateUiFonts(UINT dpi);
-void ResizeMainWindowForDpi(HWND window, UINT dpi, const RECT* suggested);
-
-HWND CreateLabel(HWND parent, const wchar_t* text, HFONT font) {
-    HWND control = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                   0, 0, 0, 0, parent, nullptr, g_instance, nullptr);
-    SetControlFont(control, font);
-    return control;
-}
-
-HWND CreateCheckbox(HWND parent, int id, const wchar_t* text) {
-    HWND control = CreateWindowExW(0, L"BUTTON", text,
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                   0, 0, 0, 0, parent,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance, nullptr);
-    SetControlFont(control, g_bodyBoldFont);
-    return control;
-}
-
-void UpdateVisibilityPending() {
-    if (!g_apply) return;
-    const bool myDrive = Button_GetCheck(g_myDrive) == BST_CHECKED;
-    int changes = myDrive != g_state.myDriveVisible ||
-        (myDrive && !cloudnav::PathEquals(g_chosenMyDrivePath, g_state.myDrivePath)) ? 1 : 0;
-    if ((Button_GetCheck(g_oneDrive) == BST_CHECKED) != g_state.oneDrive.visible) ++changes;
-    if ((Button_GetCheck(g_googleDrive) == BST_CHECKED) != g_state.googleDriveVisible) ++changes;
-    EnableWindow(g_apply, changes > 0);
-    const std::wstring summary = changes
-        ? std::to_wstring(changes) + L" visibility change(s). File Explorer will restart."
-        : L"Visibility is up to date. Select an entry to show it.";
-    SetWindowTextW(g_explanation, summary.c_str());
-}
-
-void LayoutMainControls(UINT dpi) {
-    MoveControl(g_title, 28, 16, 684, 32, dpi);
-    MoveControl(g_subtitle, 28, 50, 684, 24, dpi);
-    MoveControl(g_sectionTitle, 28, 86, 684, 22, dpi);
-    MoveControl(g_myDrive, 56, 112, 540, 25, dpi);
-    MoveControl(g_myDriveDetail, 78, 138, 520, 20, dpi);
-    MoveControl(g_oneDrive, 56, 208, 656, 25, dpi);
-    MoveControl(g_oneDriveDetail, 78, 234, 634, 20, dpi);
-    MoveControl(g_googleDrive, 56, 160, 656, 25, dpi);
-    MoveControl(g_googleDriveDetail, 78, 186, 634, 20, dpi);
-    for (int i = 0; i < 3; ++i) MoveControl(g_providerIcons[i], 28, 114 + (i == 1 ? 2 : i == 2 ? 1 : 0) * 48, 22, 22, dpi);
-    MoveControl(g_explanation, 28, 268, 476, 34, dpi);
-    MoveControl(g_apply, 520, 264, 192, 34, dpi);
-    MoveControl(g_foldersSection, 28, 314, 350, 22, dpi);
-    MoveControl(g_personalFoldersDetail, 28, 338, 400, 18, dpi);
-    MoveControl(g_personalFolders, 456, 318, 256, 34, dpi);
-    MoveControl(g_migrationSection, 28, 370, 400, 22, dpi);
-    MoveControl(g_migrateCloudDetail, 28, 394, 410, 34, dpi);
-    MoveControl(g_fullSync, 456, 374, 124, 34, dpi);
-    MoveControl(g_migrateCloud, 588, 374, 124, 34, dpi);
-    MoveControl(g_oneDriveSection, 28, 448, 324, 22, dpi);
-    MoveControl(g_startupDetail, 28, 476, 324, 24, dpi);
-    MoveControl(g_oneDriveSafety, 28, 504, 324, 56, dpi);
-    MoveControl(g_installOneDrive, 28, 568, 324, 32, dpi);
-    MoveControl(g_uninstallOneDrive, 28, 568, 324, 32, dpi);
-    MoveControl(g_disableOneDriveStartup, 28, 606, 324, 30, dpi);
-    MoveControl(g_googleSection, 388, 448, 324, 22, dpi);
-    MoveControl(g_googleClientDetail, 388, 476, 324, 24, dpi);
-    MoveControl(g_googleSafety, 388, 504, 324, 56, dpi);
-    MoveControl(g_installGoogle, 388, 568, 324, 32, dpi);
-    MoveControl(g_uninstallGoogle, 388, 568, 324, 32, dpi);
-    MoveControl(g_status, 28, 652, 570, 34, dpi);
-    MoveControl(g_refresh, 614, 648, 98, 32, dpi);
-}
-
-void CreateInterface(HWND window) {
-    g_title = CreateLabel(window, L"CloudNav", g_titleFont);
-    g_subtitle = CreateLabel(window,
-        L"File Explorer visibility, personal folders, and cloud synchronization.", g_bodyFont);
-    g_sectionTitle = CreateLabel(window, L"File Explorer navigation pane", g_bodyBoldFont);
-
-    g_myDrive = CreateCheckbox(window, IDC_MY_DRIVE, L"Google Drive — My Drive folder");
-    g_myDriveDetail = CreateLabel(window, L"", g_smallFont);
-    g_googleDrive = CreateCheckbox(window, IDC_GOOGLE_DRIVE, L"Google Drive");
-    g_googleDriveDetail = CreateLabel(window, L"", g_smallFont);
-
-    g_oneDrive = CreateCheckbox(window, IDC_ONEDRIVE, L"OneDrive");
-    g_oneDriveDetail = CreateLabel(window, L"", g_smallFont);
-    g_oneDriveSafety = CreateLabel(window, L"", g_smallFont);
-    g_disableOneDriveStartup = CreateWindowExW(
-        0, L"BUTTON", L"Disable startup at sign-in",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0, 0, 0, 0, window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DISABLE_ONEDRIVE_STARTUP)),
-        g_instance, nullptr);
-    SetControlFont(g_disableOneDriveStartup, g_bodyFont);
-    g_uninstallOneDrive = CreateWindowExW(
-        0, L"BUTTON", L"Uninstall OneDrive",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0, 0, 0, 0, window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_UNINSTALL_ONEDRIVE)),
-        g_instance, nullptr);
-    SetControlFont(g_uninstallOneDrive, g_bodyFont);
-
-
-    g_personalFolders = CreateWindowExW(
-        0, L"BUTTON", L"Personal folders…",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0, 0, 0, 0, window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PERSONAL_FOLDERS)),
-        g_instance, nullptr);
-    SetControlFont(g_personalFolders, g_bodyBoldFont);
-    g_personalFoldersDetail = CreateLabel(
-        window, L"Choose where Windows stores your six personal folders.", g_smallFont);
-
-    g_fullSync = CreateWindowExW(
-        0, L"BUTTON", L"Full sync now",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0, 0, 0, 0, window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FULL_SYNC)),
-        g_instance, nullptr);
-    SetControlFont(g_fullSync, g_bodyBoldFont);
-    g_migrateCloud = CreateWindowExW(
-        0, L"BUTTON", L"Detailed sync…",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0, 0, 0, 0, window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MIGRATE_CLOUD)),
-        g_instance, nullptr);
-    SetControlFont(g_migrateCloud, g_bodyBoldFont);
-    g_migrateCloudDetail = CreateLabel(
-        window, L"Run the same two-way full sync as the scheduled task.\r\nAccess check · 10% deletion limit", g_smallFont);
-
-    g_explanation = CreateLabel(
-        window,
-        L"Visibility is up to date.",
-        g_smallFont);
-    g_status = CreateLabel(window, L"Ready.", g_bodyFont);
-
-    g_refresh = CreateWindowExW(0, L"BUTTON", L"Refresh",
-                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                0, 0, 0, 0, window,
-                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REFRESH)), g_instance, nullptr);
-    SetControlFont(g_refresh, g_bodyFont);
-    g_apply = CreateWindowExW(0, L"BUTTON", L"Apply visibility",
-                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                              0, 0, 0, 0, window,
-                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_APPLY)), g_instance, nullptr);
-    SetControlFont(g_apply, g_bodyBoldFont);
-    g_foldersSection = CreateLabel(window, L"Personal folders", g_bodyBoldFont);
-    g_migrationSection = CreateLabel(window, L"Cloud sync", g_bodyBoldFont);
-    g_oneDriveSection = CreateLabel(window, L"OneDrive client settings", g_bodyBoldFont);
-    g_startupDetail = CreateLabel(window, L"", g_smallFont);
-    SetWindowLongPtrW(g_startupDetail, GWLP_ID, 1017);
-    g_googleSection = CreateLabel(window, L"Google Drive client settings", g_bodyBoldFont);
-    g_googleClientDetail = CreateLabel(window, L"", g_smallFont);
-    SetWindowLongPtrW(g_googleClientDetail, GWLP_ID, 1018);
-    g_googleSafety = CreateLabel(window, L"", g_smallFont);
-    SetWindowLongPtrW(g_googleSafety, GWLP_ID, 1019);
-    SetWindowLongPtrW(g_status, GWLP_ID, 1020);
-    const auto clientButton = [&](int id, const wchar_t* text) {
-        HWND button = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance, nullptr);
-        SetControlFont(button, g_bodyFont);
-        return button;
-    };
-    g_installOneDrive = clientButton(IDC_INSTALL_ONEDRIVE, L"Install OneDrive");
-    g_installGoogle = clientButton(IDC_INSTALL_GOOGLE, L"Install Google Drive");
-    g_uninstallGoogle = clientButton(IDC_UNINSTALL_GOOGLE, L"Uninstall Google Drive");
-    g_providerImages.Load(g_instance);
-    for (int i = 0; i < 3; ++i) {
-        g_providerIcons[i] = CreateWindowExW(0, L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, window,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1011 + i)), g_instance, nullptr);
-    }
-    LayoutMainControls(g_uiDpi);
+void CheckActivity() {
+    if (g_demoMode || !g_stateReady || ClientBusy() || g_activityThread.joinable()) return;
+    g_activityThread=std::thread([window=g_window] {
+        auto updated=std::make_unique<cloudnav::DashboardActivity>(cloudnav::ReadActivity(false));
+        if (PostMessageW(window,WM_ACTIVITY,0,reinterpret_cast<LPARAM>(updated.get()))) updated.release();
+    });
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    LRESULT resultCode=0;
+    if (surfaceMessage(window,message,wParam,lParam,resultCode)) return resultCode;
     switch (message) {
+    case WM_OPEN_FOLDERS:
+        if (g_handoff) Navigate(Tab::Folders,false,&*g_handoff);
+        return 0;
+    case WM_REFRESH_STATE:
+        RefreshState();
+        return 0;
+    case WM_ACTIVITY: {
+        std::unique_ptr<cloudnav::DashboardActivity> result(reinterpret_cast<cloudnav::DashboardActivity*>(lParam));
+        if (g_activityThread.joinable()) g_activityThread.join();
+        if (!g_stateBusy) g_activity=std::move(*result);
+        redraw(window);
+        if (g_closeAfterState) PostMessageW(window,WM_CLOSE,0,0);
+        return 0;
+    }
     case WM_STATE_COMPLETE: {
         std::unique_ptr<StateResult> result(reinterpret_cast<StateResult*>(lParam));
         if (g_stateThread.joinable()) g_stateThread.join();
         g_stateBusy = false;
-        if (result->available) { g_state = std::move(result->state); g_stateReady = true; }
+        if (result->available) { g_state = std::move(result->state); g_activity = std::move(result->activity); g_stateReady = true; }
         UpdateControlsFromState();
         ShowStatus(result->message, result->error);
         if (g_closeAfterState) PostMessageW(window, WM_CLOSE, 0, 0);
+        else if (g_pendingTab && g_stateReady) {
+            const auto target=*g_pendingTab;
+            Navigate(target,false,g_handoff ? &*g_handoff : nullptr);
+        }
         return 0;
     }
     case WM_CLIENT_DOWNLOAD: {
@@ -1672,6 +1382,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     case WM_TIMER:
+        if (wParam==kActivityTimer) {
+            if (g_tab==Tab::Dashboard || g_history) CheckActivity();
+            return 0;
+        }
         if (wParam == kClientProcessTimer && g_clientProcess && WaitForSingleObject(g_clientProcess, 0) == WAIT_OBJECT_0) {
             DWORD exitCode = 0; GetExitCodeProcess(g_clientProcess, &exitCode);
             CloseHandle(g_clientProcess); g_clientProcess = nullptr;
@@ -1685,134 +1399,51 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         break;
     case WM_CREATE:
-        g_uiDpi = GetDpiForWindow(window);
-        RecreateUiFonts(g_uiDpi);
-        CreateInterface(window);
+        g_window=window;
         UpdateControlsFromState();
-        ShowStatus(g_demoMode ? L"Test mode: no system changes." : L"Ready.");
-        if (g_demoMigration) {
-            PostMessageW(window, WM_COMMAND, MAKEWPARAM(IDC_MIGRATE_CLOUD, BN_CLICKED), 0);
+        if (!g_demoMode) SetTimer(window,kActivityTimer,30000,nullptr);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi=reinterpret_cast<MINMAXINFO*>(lParam);
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&mi)) {
+            mmi->ptMaxPosition={mi.rcWork.left-mi.rcMonitor.left,mi.rcWork.top-mi.rcMonitor.top};
+            mmi->ptMaxSize={mi.rcWork.right-mi.rcWork.left,mi.rcWork.bottom-mi.rcWork.top};
+            mmi->ptMinTrackSize={(std::min)(850L,mmi->ptMaxSize.x),(std::min)(567L,mmi->ptMaxSize.y)};
         }
         return 0;
-    case WM_COMMAND:
-        if (g_stateBusy) return 0;
-        if (ClientBusy() && LOWORD(wParam) != IDC_INSTALL_ONEDRIVE && LOWORD(wParam) != IDC_INSTALL_GOOGLE) return 0;
-        switch (LOWORD(wParam)) {
-        case IDC_INSTALL_ONEDRIVE: InstallClient(cloudnav::CloudClient::OneDrive); return 0;
-        case IDC_INSTALL_GOOGLE: InstallClient(cloudnav::CloudClient::GoogleDrive); return 0;
-        case IDC_UNINSTALL_GOOGLE: UninstallGoogleDrive(); return 0;
-        case IDC_MY_DRIVE:
-        case IDC_ONEDRIVE:
-        case IDC_GOOGLE_DRIVE:
-            UpdateVisibilityPending();
-            return 0;
-        case IDC_REFRESH:
-            RefreshState();
-            return 0;
-        case IDC_DISABLE_ONEDRIVE_STARTUP:
-            DisableOneDriveStartup();
-            return 0;
-        case IDC_UNINSTALL_ONEDRIVE:
-            UninstallOneDrive();
-            return 0;
-        case IDC_PERSONAL_FOLDERS: {
-            cloudnav::FolderProviders providers;
-            providers.oneDriveLabel = g_state.oneDrive.label;
-            providers.oneDriveRoot = g_state.oneDrive.path;
-            providers.googleDriveRoot = g_state.myDrivePath;
-            providers.rootMirrorTaskDetected = DetectRootMirrorTask() || g_demoMode;
-            providers.preloadDemoPlan = g_demoPlan;
-            providers.simulateRepointFailure = g_demoFailure;
-            providers.simulateOneDriveBackupActive = g_demoPlan && !g_demoFailure;
-            const bool changed = cloudnav::ShowFolderManagerDialog(
-                window, g_instance, providers, g_demoMode);
-            const auto status = changed ? L"Personal folder locations updated." : L"Folder manager closed.";
-            if (!g_demoMode) StartStateWork([status](StateResult& result) { result.message = status; });
-            else ShowStatus(status);
-            return 0;
-        }
-        case IDC_MIGRATE_CLOUD: {
-            CloudFolderHandoff handoff;
-            const cloudnav::MigrationResult result = cloudnav::ShowMigrationDialog(
-                window, g_instance, g_demoMode, g_demoMigrationResult, &handoff);
-            if (result == cloudnav::MigrationResult::ConfigureFolders) {
-                if (!g_demoMode) g_state = DetectState();
-                cloudnav::FolderProviders providers;
-                providers.oneDriveLabel = g_state.oneDrive.label;
-                providers.oneDriveRoot = g_state.oneDrive.path;
-                providers.googleDriveRoot = g_state.myDrivePath;
-                providers.copyCompleted = handoff.copyCompleted;
-                providers.copyAccountBinding = handoff.accountBinding;
-                providers.preloadDemoPlan = g_demoMode;
-                cloudnav::ShowFolderManagerDialog(window, g_instance, providers, g_demoMode);
-                if (!g_demoMode) RefreshState();
-            }
-            ShowStatus(result == cloudnav::MigrationResult::ConfigureFolders
-                ? L"Copy complete; folder manager opened."
-                : L"Cloud sync window closed.");
-            return 0;
-        }
-        case IDC_FULL_SYNC: {
-            const auto result = cloudnav::ShowMigrationDialog(
-                window, g_instance, g_demoMode, g_demoMigrationResult, nullptr, true);
-            ShowStatus(result == cloudnav::MigrationResult::Synced ?
-                L"Full sync complete." : L"Full sync was not completed. Open Detailed sync to review.",
-                result != cloudnav::MigrationResult::Synced);
-            return 0;
-        }
-        case IDC_APPLY:
-            ApplySelections();
-            return 0;
-        default:
-            break;
-        }
-        break;
-    case WM_DRAWITEM: {
-        const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item && item->CtlID >= 1011 && item->CtlID <= 1013) {
-            FillRect(item->hDC, &item->rcItem, g_backgroundBrush);
-            g_providerImages.Draw(item->hDC, item->rcItem, item->CtlID == 1012);
-            return TRUE;
-        }
-        break;
-    }
-    case WM_CTLCOLORSTATIC: {
-        HDC dc = reinterpret_cast<HDC>(wParam);
-        HWND control = reinterpret_cast<HWND>(lParam);
-        SetBkMode(dc, TRANSPARENT);
-        if (control == g_status) {
-            SetTextColor(dc, g_statusIsError ? RGB(176, 32, 37) : RGB(20, 111, 78));
-        } else if (control == g_oneDriveSafety && g_oneDriveBlocked) {
-            SetTextColor(dc, RGB(146, 64, 14));
-        } else if (control == g_myDriveDetail || control == g_oneDriveDetail ||
-                   control == g_oneDriveSafety ||
-                   control == g_googleDriveDetail || control == g_migrateCloudDetail) {
-            SetTextColor(dc, RGB(91, 101, 116));
-        } else {
-            SetTextColor(dc, RGB(30, 41, 59));
-        }
-        return reinterpret_cast<LRESULT>(g_backgroundBrush);
-    }
-    case WM_ERASEBKGND: {
-        RECT rect = {};
-        GetClientRect(window, &rect);
-        FillRect(reinterpret_cast<HDC>(wParam), &rect, g_backgroundBrush);
-        return 1;
     }
     case WM_DPICHANGED: {
-        g_uiDpi = HIWORD(wParam);
-        RecreateUiFonts(g_uiDpi);
-        LayoutMainControls(g_uiDpi);
-        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-        ResizeMainWindowForDpi(window, g_uiDpi, suggested);
-        InvalidateRect(window, nullptr, TRUE);
+        const RECT& r=*reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
         return 0;
     }
     case WM_EXITSIZEMOVE:
         SaveWindowPosition(window);
         return 0;
+    case WM_MOUSEWHEEL: {
+        static int accumulated=0;
+        accumulated-=GET_WHEEL_DELTA_WPARAM(wParam)*3;
+        const int rows=accumulated/WHEEL_DELTA;
+        accumulated%=WHEEL_DELTA;
+        if (!rows) return 0;
+        if (g_history) ScrollHistory(rows);
+        else if (g_page) g_page->scroll(rows);
+        redraw(window);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (g_history) {
+            if (wParam==VK_ESCAPE) g_history=false;
+            else if (wParam==VK_NEXT || wParam==VK_DOWN) ScrollHistory(1);
+            else if (wParam==VK_PRIOR || wParam==VK_UP) ScrollHistory(-1);
+        } else if (wParam==VK_F5 && !g_page) RefreshState();
+        else if (g_page) g_page->key(static_cast<UINT>(wParam));
+        redraw(window);
+        return 0;
     case WM_CLOSE:
-        if (g_stateBusy) {
+        if (g_page && !g_page->close()) return 0;
+        if (g_stateBusy || g_activityThread.joinable()) {
             g_closeAfterState = true;
             ShowStatus(L"Finishing the current system check before closing…");
             return 0;
@@ -1824,108 +1455,26 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         SaveWindowPosition(window);
+        clearActions();
+        g_page.reset();
         DestroyWindow(window);
+        return 0;
+    case WM_PRINTCLIENT:
+        DrawWindow(window,reinterpret_cast<HDC>(wParam));
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT paint = {};
-        HDC dc = BeginPaint(window, &paint);
-        HPEN linePen = CreatePen(PS_SOLID, 1, RGB(226, 232, 240));
-        HGDIOBJ oldPen = SelectObject(dc, linePen);
-        for (int y : {304, 360, 432}) {
-            MoveToEx(dc, ScaleDip(28, g_uiDpi), ScaleDip(y, g_uiDpi), nullptr);
-            LineTo(dc, ScaleDip(712, g_uiDpi), ScaleDip(y, g_uiDpi));
-        }
-        SelectObject(dc, oldPen);
-        DeleteObject(linePen);
-        EndPaint(window, &paint);
+        const HDC dc=BeginPaint(window,&paint);
+        DrawWindow(window,dc);
+        EndPaint(window,&paint);
         return 0;
     }
     case WM_DESTROY:
         if (g_clientProcess) { CloseHandle(g_clientProcess); g_clientProcess = nullptr; }
         PostQuitMessage(0);
         return 0;
-    default:
-        break;
     }
-    return DefWindowProcW(window, message, wParam, lParam);
-}
-
-HFONT CreateUiFont(int pointSize, int weight, UINT dpi) {
-    return CreateFontW(-MulDiv(pointSize, static_cast<int>(dpi), 72),
-                       0, 0, 0, weight, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-}
-
-void RecreateUiFonts(UINT dpi) {
-    HFONT oldTitle = g_titleFont;
-    HFONT oldBody = g_bodyFont;
-    HFONT oldBodyBold = g_bodyBoldFont;
-    HFONT oldSmall = g_smallFont;
-
-    g_titleFont = CreateUiFont(21, FW_SEMIBOLD, dpi);
-    g_bodyFont = CreateUiFont(10, FW_NORMAL, dpi);
-    g_bodyBoldFont = CreateUiFont(10, FW_SEMIBOLD, dpi);
-    g_smallFont = CreateUiFont(9, FW_NORMAL, dpi);
-
-    SetControlFont(g_title, g_titleFont);
-    SetControlFont(g_subtitle, g_bodyFont);
-    SetControlFont(g_sectionTitle, g_bodyBoldFont);
-    SetControlFont(g_foldersSection, g_bodyBoldFont);
-    SetControlFont(g_migrationSection, g_bodyBoldFont);
-    SetControlFont(g_oneDriveSection, g_bodyBoldFont);
-    SetControlFont(g_startupDetail, g_smallFont);
-    SetControlFont(g_googleSection, g_bodyBoldFont);
-    SetControlFont(g_googleClientDetail, g_smallFont);
-    SetControlFont(g_googleSafety, g_smallFont);
-    for (HWND button : {g_installOneDrive, g_installGoogle, g_uninstallGoogle}) SetControlFont(button, g_bodyFont);
-    SetControlFont(g_migrateCloud, g_bodyBoldFont);
-    SetControlFont(g_fullSync, g_bodyBoldFont);
-    SetControlFont(g_migrateCloudDetail, g_smallFont);
-    SetControlFont(g_myDrive, g_bodyBoldFont);
-    SetControlFont(g_myDriveDetail, g_smallFont);
-    SetControlFont(g_oneDrive, g_bodyBoldFont);
-    SetControlFont(g_oneDriveDetail, g_smallFont);
-    SetControlFont(g_oneDriveSafety, g_smallFont);
-    SetControlFont(g_disableOneDriveStartup, g_bodyFont);
-    SetControlFont(g_uninstallOneDrive, g_bodyFont);
-    SetControlFont(g_googleDrive, g_bodyBoldFont);
-    SetControlFont(g_googleDriveDetail, g_smallFont);
-    SetControlFont(g_personalFolders, g_bodyBoldFont);
-    SetControlFont(g_personalFoldersDetail, g_smallFont);
-    SetControlFont(g_explanation, g_smallFont);
-    SetControlFont(g_status, g_bodyFont);
-    SetControlFont(g_refresh, g_bodyFont);
-    SetControlFont(g_apply, g_bodyBoldFont);
-
-    if (oldTitle) DeleteObject(oldTitle);
-    if (oldBody) DeleteObject(oldBody);
-    if (oldBodyBold) DeleteObject(oldBodyBold);
-    if (oldSmall) DeleteObject(oldSmall);
-}
-
-void ResizeMainWindowForDpi(HWND window, UINT dpi, const RECT* suggested) {
-    RECT dimensions = {
-        0, 0,
-        ScaleDip(kMainClientWidthDip, dpi),
-        ScaleDip(kMainClientHeightDip, dpi)
-    };
-    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
-    const DWORD extendedStyle = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE));
-    AdjustWindowRectExForDpi(&dimensions, style, FALSE, extendedStyle, dpi);
-
-    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
-    int x = 0;
-    int y = 0;
-    if (suggested) {
-        x = suggested->left;
-        y = suggested->top;
-    } else {
-        flags |= SWP_NOMOVE;
-    }
-    SetWindowPos(window, nullptr, x, y,
-                 dimensions.right - dimensions.left,
-                 dimensions.bottom - dimensions.top, flags);
+    return DefWindowProcW(window,message,wParam,lParam);
 }
 
 int RunElevatedHelper(int argumentCount, wchar_t** arguments) {
@@ -1952,6 +1501,20 @@ int RunElevatedHelper(int argumentCount, wchar_t** arguments) {
 #include "../tests/UserNavigationScenario.h"
 
 }  // namespace
+
+namespace cloudnav::view {
+void openHistory(HWND owner) {
+    g_history=true;
+    g_historyOffset=0;
+    CheckActivity();
+    redraw(owner);
+}
+void openFolders(HWND owner,const CloudFolderHandoff& handoff) {
+    g_handoff=handoff;
+    PostMessageW(owner,WM_OPEN_FOLDERS,0,0);
+}
+void refreshState(HWND owner) { PostMessageW(owner,WM_REFRESH_STATE,0,0); }
+}
 
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     SetThreadUILanguage(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US));
@@ -1994,7 +1557,16 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
         return result;
     }
     for (int index = 1; arguments && index < argumentCount; ++index) {
-        if (EqualsInsensitive(arguments[index], L"--demo-slow-detection")) {
+        if (EqualsInsensitive(arguments[index], L"--demo-screen") && index+1<argumentCount) {
+            g_demoMode=g_fixture=true;
+            const std::wstring screen=arguments[++index];
+            if (screen==L"settings") g_firstTab=Tab::Settings;
+            if (screen==L"folders") { g_firstTab=Tab::Folders; g_folderPreview=true; }
+            if (screen==L"sync" || screen==L"summary" || screen==L"files") {
+                g_firstTab=Tab::Sync;
+                g_syncPreview=screen==L"sync"?1:screen==L"summary"?2:3;
+            }
+        } else if (EqualsInsensitive(arguments[index], L"--demo-slow-detection")) {
             g_demoMode = true;
             g_demoSlowDetection = true;
         } else if (EqualsInsensitive(arguments[index], L"--demo")) {
@@ -2026,8 +1598,11 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
 
     INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&controls);
-    g_backgroundBrush = CreateSolidBrush(RGB(248, 250, 252));
-    if (g_demoMode && !g_demoSlowDetection) { g_state = DetectState(); g_stateReady = true; }
+    if (g_demoMode && !g_demoSlowDetection) {
+        g_state = DetectState();
+        g_activity = cloudnav::ReadActivity(true);
+        g_stateReady = true;
+    }
 
     WNDCLASSEXW windowClass = {sizeof(windowClass)};
     windowClass.style = CS_HREDRAW | CS_VREDRAW;
@@ -2036,7 +1611,6 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     windowClass.hIcon = static_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_CLOUDNAV), IMAGE_ICON, 32, 32, LR_SHARED));
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.hbrBackground = g_backgroundBrush;
     windowClass.lpszClassName = L"CloudNavWindow";
     windowClass.hIconSm = static_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_CLOUDNAV), IMAGE_ICON, 16, 16, LR_SHARED));
@@ -2045,27 +1619,24 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
         return 1;
     }
 
-    RECT dimensions = {0, 0, kMainClientWidthDip, kMainClientHeightDip};
-    AdjustWindowRectEx(&dimensions, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                       FALSE, 0);
-    g_window = CreateWindowExW(
-        0, windowClass.lpszClassName,
-        g_demoMode ? CLOUDNAV_TITLE L" — visual test" : CLOUDNAV_TITLE,
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, dimensions.right - dimensions.left, dimensions.bottom - dimensions.top,
-        nullptr, nullptr, instance, nullptr);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    const double scale = g_fixture ? 1.0 : (std::min)({(work.right-work.left-20)/double(kDesignWidth),
+        (work.bottom-work.top-20)/double(kDesignHeight), (std::max)(1.0, GetDpiForSystem()/144.0)});
+    const int width = static_cast<int>(kDesignWidth*scale), height = static_cast<int>(kDesignHeight*scale);
+    g_window = CreateWindowExW(0, windowClass.lpszClassName,
+        g_demoMode ? CLOUDNAV_TITLE L" — visual test" : CLOUDNAV_TITLE, WS_OVERLAPPEDWINDOW,
+        work.left+(work.right-work.left-width)/2, work.top+(work.bottom-work.top-height)/2,
+        width, height, nullptr, nullptr, instance, nullptr);
     if (!g_window) {
         CoUninitialize();
         return 1;
     }
-    const UINT actualDpi = GetDpiForWindow(g_window);
-    if (actualDpi != g_uiDpi) {
-        g_uiDpi = actualDpi;
-        RecreateUiFonts(g_uiDpi);
-        LayoutMainControls(g_uiDpi);
-    }
-    ResizeMainWindowForDpi(g_window, g_uiDpi, nullptr);
-    RestoreWindowPosition(g_window);
+    const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(g_window,DWMWA_WINDOW_CORNER_PREFERENCE,&corners,sizeof(corners));
+    if (!g_fixture) RestoreWindowPosition(g_window);
+    if (g_demoMigration) g_firstTab=Tab::Sync;
+    if (g_firstTab!=Tab::Dashboard) Navigate(g_firstTab);
     ShowWindow(g_window, showCommand);
     UpdateWindow(g_window);
     if (!g_stateReady) StartStateWork([](StateResult& result) {
@@ -2078,7 +1649,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
 
     MSG message = {};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(g_window, &message)) {
+        if (!cloudnav::view::surfaceKey(g_window, message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -2087,11 +1658,8 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     g_cancelClientDownload = true;
     if (g_clientDownloadThread.joinable()) g_clientDownloadThread.join();
 
-    DeleteObject(g_titleFont);
-    DeleteObject(g_bodyFont);
-    DeleteObject(g_bodyBoldFont);
-    DeleteObject(g_smallFont);
-    DeleteObject(g_backgroundBrush);
+    if (g_stateThread.joinable()) g_stateThread.join();
+    if (g_activityThread.joinable()) g_activityThread.join();
     CoUninitialize();
     return static_cast<int>(message.wParam);
 }

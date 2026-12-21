@@ -33,6 +33,9 @@
 #include "resource.h"
 #include "version.h"
 #include "ui.h"
+#include "activity.h"
+#include "surface.h"
+#include "sync_view_ui.h"
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -48,8 +51,8 @@ constexpr unsigned kGoogleInventoryDone = 1u << 1;
 constexpr unsigned kOneDriveHistoryDone = 1u << 2;
 constexpr unsigned kGoogleHistoryDone = 1u << 3;
 constexpr unsigned kComparisonDone = 1u << 4;
-constexpr UINT WM_MIGRATION_PROGRESS = WM_APP + 41;
-constexpr UINT WM_MIGRATION_COMPLETE = WM_APP + 42;
+constexpr UINT WM_MIGRATION_PROGRESS = WM_APP + 141;
+constexpr UINT WM_MIGRATION_COMPLETE = WM_APP + 142;
 
 using Task = MigrationTask;
 
@@ -89,7 +92,6 @@ struct CompletionUpdate {
     bool success = false;
     bool cancelled = false;
     std::wstring message;
-    AnalysisReport report;
     SyncAnalysis sync;
     std::vector<SyncRow> plan;
     int unattendedCode = -1;
@@ -114,12 +116,10 @@ struct DialogContext {
     bool progressConsistent = true;
     int operationPercent = 0;
     bool cancellationConsistent = true;
-    AnalysisReport report;
     SyncAnalysis sync;
     std::vector<SyncRow> plan;
     SyncMode mode = SyncMode::ToGoogle;
     TransferProgress transferProgress;
-    ui::DialogTheme theme;
     std::atomic<unsigned> statisticsUpdates = 0;
     std::atomic<unsigned> inventoryReads = 0;
     std::atomic<unsigned> processStarts = 0;
@@ -132,7 +132,6 @@ struct DialogContext {
     bool parallelListing = false;
     std::wstring listingStatus[2];
     unsigned peakChildProcesses = 0;
-    ui::ProviderImages images;
     Task task = Task::None;
     std::wstring demoResultPath;
     std::wstring runtimePath;
@@ -322,7 +321,13 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
                 MigrationStage stage, std::wstring& error, DWORD* processExitCode = nullptr, AnalysisReport* report = nullptr,
                 std::string* captured = nullptr, bool privateOutput = false, TransferProgress* transferProgress = nullptr,
                 const std::wstring& inventoryCache = {}) {
-    if (context.cancelRequested || (captured && !privateOutput && context.listingFailed)) return false;
+    // Let an in-flight lock request return its ID and always finish the
+    // corresponding unlock. Both run with the shared-history timeouts.
+    const bool backend = stage == MigrationStage::History && arguments.size() >= 2 && arguments[0] == L"backend";
+    const bool unlocking = backend && arguments[1] == L"cloudnav-unlock";
+    const bool lockCommand = unlocking || (backend && arguments[1] == L"cloudnav-lock");
+    const auto cancelled = [&] { return context.cancelRequested || (captured && !privateOutput && context.listingFailed); };
+    if (!unlocking && cancelled()) return false;
     if (!context.job) { error = L"Unable to contain the transfer processes."; return false; }
     const auto inventoryProgress = inventoryCache.empty() ? L"" : inventoryCache + L".progress-" + std::to_wstring(GetCurrentProcessId());
     if (!inventoryProgress.empty()) DeleteFileW(inventoryProgress.c_str());
@@ -381,9 +386,9 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
     ++context.processStarts;
     CloseHandle(process.hThread);
     EnterCriticalSection(&context.processLock);
-    context.childProcesses.push_back(process.hProcess);
+    if (!lockCommand) context.childProcesses.push_back(process.hProcess);
     context.peakChildProcesses = (std::max)(context.peakChildProcesses, static_cast<unsigned>(context.childProcesses.size()));
-    if (context.cancelRequested || (captured && !privateOutput && context.listingFailed)) TerminateProcess(process.hProcess, ERROR_CANCELLED);
+    if (!lockCommand && cancelled()) TerminateProcess(process.hProcess, ERROR_CANCELLED);
     LeaveCriticalSection(&context.processLock);
     launchLock.unlock();
 
@@ -407,7 +412,7 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
     HANDLE log = (captured || privateOutput) ? INVALID_HANDLE_VALUE : CreateFileW(context.logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     for (;;) {
-        if (context.cancelRequested || (captured && !privateOutput && context.listingFailed)) TerminateProcess(process.hProcess, ERROR_CANCELLED);
+        if (!lockCommand && cancelled()) TerminateProcess(process.hProcess, ERROR_CANCELLED);
         // A blocking pipe read freezes progress during provider enumeration.
         // Poll availability so even a silent listing gets an honest heartbeat.
         const auto now = GetTickCount64();
@@ -491,7 +496,7 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
         DeleteFileW(combinedPath.c_str());
         report->complete = exitCode == 0 && !context.cancelRequested && !report->malformed && report->Count('!') == 0;
     }
-    if (context.cancelRequested || exitCode == ERROR_CANCELLED) return false;
+    if ((!lockCommand && context.cancelRequested) || exitCode == ERROR_CANCELLED) return false;
     if (exitCode != 0) {
         error = privateOutput ? L"Account connection or root check failed (code " + std::to_wstring(exitCode) +
             L"). Check your sign-in and drive permissions, then reconnect. Authentication output is not logged." :
@@ -901,7 +906,6 @@ bool SaveSharedHistory(DialogContext& context, const SyncJson& baseline, const s
 
 bool ReleaseCloudLock(DialogContext& context, std::wstring& error) {
     if (context.cloudLockId.empty()) return true;
-    const bool cancelled = context.cancelRequested.exchange(false);
     context.listingFailed = false;
     bool ok = false;
     if (context.oneDrivePath == L"cloudnav-onedrive:") {
@@ -913,7 +917,6 @@ bool ReleaseCloudLock(DialogContext& context, std::wstring& error) {
         std::filesystem::remove(std::filesystem::path(context.oneDrivePath) / L".CloudNav-history/.sync/active", ec);
         ok = !ec;
     }
-    context.cancelRequested = cancelled;
     if (ok) { DeleteFileW((SyncStatePath(context) + L".lock").c_str()); context.cloudLockId.clear(); context.cloudLockParentId.clear(); }
     return ok;
 }
@@ -945,27 +948,7 @@ bool AcquireCloudLock(DialogContext& context, std::wstring& error) {
     const SyncJson saved = {{"binding", context.historyBinding}, {"id", WideToUtf8(context.cloudLockId)},
         {"parentId", WideToUtf8(context.cloudLockParentId)}};
     if (!WriteEvidence(journal, saved.dump())) { error = L"Unable to save cloud lock recovery state."; return false; }
-    return true;
-}
-
-AnalysisReport SyncReport(const SyncAnalysis& analysis, const std::vector<SyncRow>& rows) {
-    AnalysisReport report;
-    report.available = true;
-    report.complete = analysis.complete;
-    report.summaryOverride = SyncPlanSummary(rows, analysis.complete);
-    for (const auto& row : rows) {
-        auto& file = report.files[row.path];
-        file.category = row.category;
-        file.bytes = row.bytes;
-        file.sizeKnown = row.action != SyncAction::Ignored;
-        if (row.action == SyncAction::Ignored) file.error = FindIgnoredGooglePath(analysis.ignoredGooglePaths, row.path)->reason;
-        if (row.action == SyncAction::Blocked) file.error = "Ambiguous name, path collision, or incomplete analysis.";
-    }
-    if (!analysis.error.empty()) {
-        auto& file = report.files["[analysis]"];
-        file.category = '!'; file.error = analysis.error;
-    }
-    return report;
+    return !context.cancelRequested;
 }
 
 bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
@@ -1185,16 +1168,15 @@ DWORD WINAPI WorkerProc(void* parameter) {
     bool success = false;
     int unattendedCode = -1;
     std::wstring error;
-    AnalysisReport report;
     SyncAnalysis sync;
     std::vector<SyncRow> plan;
-    const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Global\\CloudNav.CloudSync");
+    const HANDLE mutex = CreateMutexW(nullptr, FALSE, context.demoMode ? nullptr : L"Global\\CloudNav.CloudSync");
     const DWORD lock = mutex ? WaitForSingleObject(mutex, 0) : WAIT_FAILED;
     const bool locked = lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED;
     try {
     if (!locked) {
         error = L"Another CloudNav operation is using these accounts. Try again when it finishes.";
-    } else if (!ExtractRclone(context.instance, context.runtimePath, error)) {
+    } else if (!context.demoMode && !ExtractRclone(context.instance, context.runtimePath, error)) {
         success = false;
     } else if (context.demoMode) {
         const auto stage = context.task == Task::Analyze ? MigrationStage::Analyzing :
@@ -1310,7 +1292,6 @@ DWORD WINAPI WorkerProc(void* parameter) {
                 "Google Drive contains 2 files with this same path. CloudNav ignored all of them; rename them to unique names to sync them with OneDrive."}}};
             sync.complete = success;
             plan = sync.Plan(context.mode);
-            report = SyncReport(sync, plan);
             if (success) {
                 context.listingStatus[0] = L"OneDrive : 4 files read — complete";
                 context.listingStatus[1] = L"Google Drive : 3 files read — complete";
@@ -1326,7 +1307,6 @@ DWORD WINAPI WorkerProc(void* parameter) {
         success = PrepareSharedHistory(context, error) && AcquireCloudLock(context, error) &&
             ReadCurrentSync(context, sync, error, MigrationStage::Analyzing, true);
         plan = sync.Plan(context.mode);
-        report = SyncReport(sync, plan);
         if (success) PostAnalysisMilestone(context, kComparisonDone);
     } else if (context.task == Task::Copy) {
         success = PrepareSharedHistory(context, error) && AcquireCloudLock(context, error) && ExecuteSyncPlan(context, error);
@@ -1334,137 +1314,43 @@ DWORD WINAPI WorkerProc(void* parameter) {
         unattendedCode = RunUnattendedSync(context, false, false, kQuickSyncAccessMarker,
             kQuickSyncMaxDeletePercent, error);
         success = unattendedCode == 0 && !context.cancelRequested;
-        sync = std::move(context.sync);
-        plan = std::move(context.plan);
-        if (sync.complete) report = SyncReport(sync, plan);
     }
     } catch (const std::exception& e) { success = false; error = Utf8ToWide(e.what()); }
     std::wstring unlockError;
     if (!ReleaseCloudLock(context, unlockError)) { success = false; error += L" Cloud lock release failed. " + unlockError; }
     context.analysisActive = false;
+    if (context.task == Task::QuickSync) {
+        sync = std::move(context.sync);
+        plan = std::move(context.plan);
+        // Keep any inventory recovered before a failed read available for
+        // inspection only. A partial comparison can never be applied.
+        if (!success && !context.cancelRequested && plan.empty()) {
+            sync.complete = false;
+            try { plan = sync.Plan(context.mode); }
+            catch (const std::exception& e) { error += L" " + Utf8ToWide(e.what()); }
+        }
+    }
+    if (!context.demoMode && IsSyncTask(context.task)) {
+        const int result = context.cancelRequested ? 4 : success ? 0 : !locked ? 2 : unattendedCode == 3 ? 3 : 1;
+        const bool quick = context.task == Task::QuickSync;
+        RecordActivity(false, context.mode, result, quick ? sync : context.sync, quick ? plan : context.plan);
+    }
     if (locked) ReleaseMutex(mutex);
     if (mutex) CloseHandle(mutex);
     auto* completion = new CompletionUpdate{context.task, success, context.cancelRequested.load(), error,
-        std::move(report), std::move(sync), std::move(plan), unattendedCode};
+        std::move(sync), std::move(plan), unattendedCode};
     if (!PostMessageW(context.dialog, WM_MIGRATION_COMPLETE, 0, reinterpret_cast<LPARAM>(completion))) delete completion;
     return 0;
-}
-
-void RefreshButtons(DialogContext& context) {
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_ONEDRIVE_CONNECT), !context.running);
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_GOOGLE_CONNECT), !context.running);
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_ANALYZE), !context.running && context.oneDriveReady && context.googleReady);
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_COPY), !context.running && context.analyzed && !context.report.Count('!'));
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_MODE), !context.running);
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_COPY, context.mode == SyncMode::Bidirectional ? L"Sync" : L"Copy");
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_CUTOVER), !context.running && context.copied && !context.quickSync);
-    EnableWindow(GetDlgItem(context.dialog, IDC_MIGRATION_REPORT), !context.running && context.report.available);
-    const int primary = context.running || (context.quickSync && context.copied) ? IDCANCEL : context.copied ? IDC_MIGRATION_CUTOVER :
-        context.analyzed ? IDC_MIGRATION_COPY :
-        IsWindowEnabled(GetDlgItem(context.dialog, IDC_MIGRATION_ANALYZE)) ? IDC_MIGRATION_ANALYZE : IDCANCEL;
-    for (int id : {IDC_MIGRATION_ANALYZE, IDC_MIGRATION_COPY, IDC_MIGRATION_CUTOVER, IDCANCEL}) {
-        SendDlgItemMessageW(context.dialog, id, BM_SETSTYLE, id == primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
-        SendDlgItemMessageW(context.dialog, id, WM_SETFONT, id == primary
-            ? reinterpret_cast<WPARAM>(context.theme.bold) : SendMessageW(context.dialog, WM_GETFONT, 0, 0), TRUE);
-    }
-    SendMessageW(context.dialog, DM_SETDEFID, primary, 0);
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_ONEDRIVE_CONNECT, context.oneDriveReady ? L"Reconnect…" : L"Connect…");
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_GOOGLE_CONNECT, context.googleReady ? L"Reconnect…" : L"Connect…");
-    SetDlgItemTextW(context.dialog, IDCANCEL, context.running ? L"Cancel" : L"Close");
-}
-
-std::wstring CurrentPlanDetails(const DialogContext& context) {
-    if (!context.report.available) return L"Analyze both accounts to see the proposed actions.";
-    const auto& rows = context.plan;
-    size_t toGoogle = 0, toOneDrive = 0;
-    for (const auto& row : rows) {
-        toGoogle += row.action == SyncAction::ToGoogle || row.action == SyncAction::KeepBoth;
-        toOneDrive += row.action == SyncAction::ToOneDrive || row.action == SyncAction::KeepBoth;
-    }
-    return std::wstring(!context.analyzed && context.sync.complete && !context.running ? L"Previous plan — new analysis required.\r\n" : L"") +
-        L"→ Google Drive : " + std::to_wstring(toGoogle) + L"    → OneDrive : " + std::to_wstring(toOneDrive) +
-        L"    Planned data: " + FormatBytes(SyncPlannedBytes(context.sync, rows)) + L"\r\n" +
-        (context.mode != SyncMode::Bidirectional ? L"Copy missing/newer source files directly; no archiving. Extra destination files are kept." :
-        context.sync.recoveryExpired ? L"Recovery: resume from saved history; removals are archived and edits are preserved." :
-        context.sync.recovery ? L"Recovery: merge without removals. New history will be created after success." :
-        context.sync.hasBaseline ? L"History available: deletions are propagated with archiving." :
-        L"First merge: no removals. Newer files win; equal-date conflicts keep both.");
-}
-
-void RefreshPlan(DialogContext& context) {
-    if (context.report.available) {
-        context.plan = context.sync.Plan(context.mode);
-        context.report = SyncReport(context.sync, context.plan);
-        SetDlgItemTextW(context.dialog, IDC_MIGRATION_SUMMARY, context.report.Summary().c_str());
-    }
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_PLAN, CurrentPlanDetails(context).c_str());
-    RefreshButtons(context);
-}
-
-void SetMigrationProgress(DialogContext& context, int percent) {
-    const HWND bar = GetDlgItem(context.dialog, IDC_MIGRATION_PROGRESS);
-    const bool indeterminate = percent < 0;
-    if (context.indeterminate != indeterminate) {
-        const LONG_PTR style = GetWindowLongPtrW(bar, GWL_STYLE);
-        if (!indeterminate) SendMessageW(bar, PBM_SETMARQUEE, FALSE, 0);
-        SetWindowLongPtrW(bar, GWL_STYLE, indeterminate ? style | PBS_MARQUEE : style & ~PBS_MARQUEE);
-        if (indeterminate) SendMessageW(bar, PBM_SETMARQUEE, TRUE, 35);
-        context.indeterminate = indeterminate;
-    }
-    if (!indeterminate) SendMessageW(bar, PBM_SETPOS, percent, 0);
-}
-
-void StartTask(DialogContext& context, Task task) {
-    if (context.running) return;
-    if (task != Task::QuickSync) context.quickSync = false;
-    if (task != Task::Copy) { context.report = {}; context.sync = {}; context.plan.clear(); }
-    const auto summary = (task == Task::Copy && context.report.available
-        ? L"Before copy — " : std::wstring()) + context.report.Summary();
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_SUMMARY, summary.c_str());
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_PLAN, CurrentPlanDetails(context).c_str());
-    InvalidateMigrationValidation(task, context.analyzed, context.copied);
-    if (task == Task::Analyze || task == Task::QuickSync) context.sawAnalyzeProgress = false;
-    if (task == Task::Analyze || task == Task::Copy || task == Task::QuickSync) {
-        context.sawCopyProgress = false;
-        context.sawVerifyProgress = false;
-        context.progressConsistent = true;
-    }
-    context.running = true;
-    context.task = task;
-    context.cancelRequested = false;
-    context.analysisMilestones = 0;
-    context.verificationMilestones = 0;
-    context.operationPercent = 0;
-    context.analysisActive = task == Task::Analyze || task == Task::QuickSync;
-    context.listingStatus[0].clear();
-    context.listingStatus[1].clear();
-    if (task == Task::Analyze || task == Task::QuickSync) context.sawHistoryProgress = false;
-    SendDlgItemMessageW(context.dialog, IDC_MIGRATION_PROGRESS, PBM_SETSTATE, PBST_NORMAL, 0);
-    SetMigrationProgress(context, context.analysisActive || IsSyncTask(task) ? 0 : -1);
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_PHASE, MigrationStageTitle(MigrationStage::Preparing));
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_STATS, L"Waiting for progress…");
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_DETAILS, MigrationStageDetails(MigrationStage::Preparing));
-    RefreshButtons(context);
-    context.worker = CreateThread(nullptr, 0, WorkerProc, &context, 0, nullptr);
-    if (!context.worker) {
-        context.running = false;
-        context.analysisActive = false;
-        SetMigrationProgress(context, 0);
-        SetDlgItemTextW(context.dialog, IDC_MIGRATION_DETAILS, L"Unable to start the operation.");
-        RefreshButtons(context);
-    }
 }
 
 void CancelTask(DialogContext& context) {
     context.cancelRequested = true;
     EnterCriticalSection(&context.processLock);
-    for (HANDLE process : context.childProcesses) TerminateProcess(process, ERROR_CANCELLED);
+    for (HANDLE child : context.childProcesses) TerminateProcess(child,ERROR_CANCELLED);
     LeaveCriticalSection(&context.processLock);
-    SetMigrationProgress(context, IsSyncTask(context.task) ? context.operationPercent : 0);
-    SetDlgItemTextW(context.dialog, IDC_MIGRATION_DETAILS, L"Cancelling… Files already copied will be reused when resuming.");
 }
 
-void RestoreAuthenticationFocus(HWND dialog, Task task) {
+void RestoreAuthenticationFocus(HWND dialog) {
     if (!IsWindow(dialog) || !IsWindowVisible(dialog)) return;
 
     const HWND foreground = GetForegroundWindow();
@@ -1477,12 +1363,7 @@ void RestoreAuthenticationFocus(HWND dialog, Task task) {
     SetWindowPos(dialog, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(dialog);
     SetActiveWindow(dialog);
-    HWND target = GetDlgItem(dialog, task == Task::AuthenticateOneDrive ?
-        IDC_MIGRATION_ONEDRIVE_CONNECT : IDC_MIGRATION_GOOGLE_CONNECT);
-    if (IsWindowEnabled(GetDlgItem(dialog, IDC_MIGRATION_ANALYZE)))
-        target = GetDlgItem(dialog, IDC_MIGRATION_ANALYZE);
-    if (target && IsWindowEnabled(target)) SetFocus(target);
-
+    SetFocus(dialog);
     if (attached) AttachThreadInput(currentThread, foregroundThread, FALSE);
     if (GetForegroundWindow() != dialog) {
         FLASHWINFO flash{sizeof(flash), dialog, FLASHW_TRAY, 3, 0};
@@ -1509,387 +1390,13 @@ void WriteMilestone(const DialogContext& context, const wchar_t* name, bool pass
     WriteEvidence(context.demoResultPath.substr(0, slash + 1) + name, passed ? "{\"passed\":true}" : "{\"passed\":false}");
 }
 
-struct ReportRow {
-    char category;
-    std::wstring status, path, size, error, action;
-    bool changes;
-};
+#include "sync_view_page.h"
 
-struct ReportDialog {
-    DialogContext* owner;
-    ui::DialogTheme theme;
-    std::vector<ReportRow> rows;
-    std::vector<size_t> visible;
-};
+} // namespace
 
-void FilterReport(HWND dialog, ReportDialog& context) {
-    const int selection = ComboBox_GetCurSel(GetDlgItem(dialog, IDC_REPORT_FILTER));
-    const char category = selection > 1 && selection <= 7 ? "+*=-~!"[selection - 2] : 0;
-    context.visible.clear();
-    for (size_t i = 0; i < context.rows.size(); ++i)
-        if (selection == 0 ? context.rows[i].changes : !category || context.rows[i].category == category) context.visible.push_back(i);
-    const HWND list = GetDlgItem(dialog, IDC_REPORT_LIST);
-    ListView_SetItemCountEx(list, static_cast<int>(context.visible.size()), 0);
-    InvalidateRect(list, nullptr, TRUE);
-    SetDlgItemTextW(dialog, IDC_REPORT_SELECTED, L"Select a file to read and copy its full path.");
-    if (context.visible.size() == 1) {
-        ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-        const auto& row = context.rows[context.visible.front()];
-        SetDlgItemTextW(dialog, IDC_REPORT_SELECTED, (row.path + L"\r\n" + row.action +
-            (row.error.empty() ? L"" : L" — " + row.error)).c_str());
-    }
-    if (selection == 2) WriteMilestone(*context.owner, L"report-filtered.json",
-        context.visible.size() == context.owner->report.Count('+'));
-}
-
-INT_PTR CALLBACK ReportDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    auto* context = reinterpret_cast<ReportDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
-    if (message == WM_INITDIALOG) {
-        context = reinterpret_cast<ReportDialog*>(lParam);
-        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        context->theme.Initialize(dialog, IDC_DIALOG_HEADING);
-        SetDlgItemTextW(dialog, IDC_MIGRATION_SUMMARY, context->owner->report.Summary().c_str());
-        std::map<std::string, std::wstring> actions;
-        std::set<std::string> plannedPaths;
-        for (const auto& row : context->owner->plan) {
-            actions[row.path] = std::wstring(SyncActionLabel(row.action)) + (row.editDeleteConflict ? L" — restore the edited version" : L"");
-            if (SyncChangesFiles(row.action)) plannedPaths.insert(row.path);
-        }
-        for (const auto& item : context->owner->report.files) {
-            const auto& file = item.second;
-            context->rows.push_back({file.category, AnalysisCategory(file.category), Utf8ToWide(item.first),
-                file.sizeKnown ? FormatBytes(file.bytes) : L"—", Utf8ToWide(file.error), actions[item.first], plannedPaths.count(item.first) != 0});
-        }
-        for (const wchar_t* label : {L"Planned changes", L"All files", L"OneDrive only", L"Different", L"Identical", L"Google Drive only", L"Ignored", L"Errors"})
-            ComboBox_AddString(GetDlgItem(dialog, IDC_REPORT_FILTER), label);
-        ComboBox_SetCurSel(GetDlgItem(dialog, IDC_REPORT_FILTER), 0);
-        const HWND list = GetDlgItem(dialog, IDC_REPORT_LIST);
-        ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        RECT bounds = {};
-        GetClientRect(list, &bounds);
-        const int width = bounds.right;
-        int index = 0;
-        for (const wchar_t* title : {L"Result", L"File path", L"Proposed action", L"Size"}) {
-            LVCOLUMNW column = {};
-            column.mask = LVCF_TEXT | LVCF_WIDTH;
-            column.pszText = const_cast<wchar_t*>(title);
-            column.cx = width * (index == 0 ? 20 : index == 1 ? 35 : index == 2 ? 33 : 10) / 100;
-            ListView_InsertColumn(list, index++, &column);
-        }
-        FilterReport(dialog, *context);
-        WriteMilestone(*context->owner, L"report-open.json", context->rows.size() == context->owner->report.files.size() &&
-            ListView_GetItemCount(list) == static_cast<int>(context->rows.size()) &&
-            ui::ControlText(dialog, IDC_MIGRATION_SUMMARY) == context->owner->report.Summary());
-        return TRUE;
-    }
-    if (!context) return FALSE;
-    if (message == WM_COMMAND) {
-        if (LOWORD(wParam) == IDCANCEL) { EndDialog(dialog, 0); return TRUE; }
-        if (LOWORD(wParam) == IDC_REPORT_FILTER && HIWORD(wParam) == CBN_SELCHANGE) { FilterReport(dialog, *context); return TRUE; }
-    } else if (message == WM_NOTIFY) {
-        const auto* header = reinterpret_cast<NMHDR*>(lParam);
-        if (header->idFrom == IDC_REPORT_LIST && header->code == LVN_GETDISPINFOW) {
-            auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
-            if ((info->item.mask & LVIF_TEXT) && info->item.iItem >= 0 && static_cast<size_t>(info->item.iItem) < context->visible.size()) {
-                const auto& row = context->rows[context->visible[info->item.iItem]];
-                const auto& text = info->item.iSubItem == 0 ? row.status : info->item.iSubItem == 1 ? row.path :
-                    info->item.iSubItem == 2 ? row.action : row.size;
-                wcsncpy_s(info->item.pszText, info->item.cchTextMax, text.c_str(), _TRUNCATE);
-            }
-            return TRUE;
-        }
-        if (header->idFrom == IDC_REPORT_LIST && header->code == LVN_ITEMCHANGED) {
-            const int selected = ListView_GetNextItem(header->hwndFrom, -1, LVNI_SELECTED);
-            if (selected >= 0 && static_cast<size_t>(selected) < context->visible.size()) {
-                const auto& row = context->rows[context->visible[selected]];
-                SetDlgItemTextW(dialog, IDC_REPORT_SELECTED, (row.path + L"\r\n" + row.action +
-                    (row.error.empty() ? L"" : L" — " + row.error)).c_str());
-            }
-        }
-    } else if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
-        return context->theme.Color(reinterpret_cast<HDC>(wParam));
-    } else if (message == WM_CLOSE) { EndDialog(dialog, 0); return TRUE; }
-    return FALSE;
-}
-
-INT_PTR CALLBACK MigrationDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    auto* context = reinterpret_cast<DialogContext*>(GetWindowLongPtrW(dialog, DWLP_USER));
-    if (message == WM_INITDIALOG) {
-        context = reinterpret_cast<DialogContext*>(lParam);
-        context->dialog = dialog;
-        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        context->theme.Initialize(dialog, IDC_DIALOG_HEADING);
-        context->images.Load(context->instance);
-        for (auto mode : {SyncMode::ToGoogle, SyncMode::ToOneDrive, SyncMode::Bidirectional})
-            ComboBox_AddString(GetDlgItem(dialog, IDC_MIGRATION_MODE), SyncModeLabel(mode));
-        context->mode = context->quickSync ? SyncMode::Bidirectional : LoadSyncMode(context->demoMode);
-        ComboBox_SetCurSel(GetDlgItem(dialog, IDC_MIGRATION_MODE), static_cast<int>(context->mode));
-        SendDlgItemMessageW(dialog, IDC_MIGRATION_PROGRESS, PBM_SETRANGE32, 0, 100);
-        context->configPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\rclone.conf";
-        SetWindowTextW(dialog, CLOUDNAV_TITLE L" — cloud sync");
-        context->logPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\migration.log";
-        EnsureParentDirectory(context->configPath);
-        const auto savedConfig = ReadSyncFile(context->configPath);
-        context->oneDriveReady = context->demoMode || AuthReady(savedConfig, "cloudnav-onedrive", true);
-        context->googleReady = context->demoMode || AuthReady(savedConfig, "cloudnav-gdrive", false);
-        SetDlgItemTextW(dialog, IDC_MIGRATION_ONEDRIVE_STATUS, context->demoMode ? L"Demo account" : context->oneDriveReady ? L"Connection saved" : L"Not connected");
-        SetDlgItemTextW(dialog, IDC_MIGRATION_GOOGLE_STATUS, context->demoMode ? L"Demo account" : context->googleReady ? L"Connection saved" : L"Not connected");
-        if (context->oneDriveReady && context->googleReady)
-            SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS,
-                L"Analysis checks account access and estimates the copy. No files are transferred.");
-        if (!context->demoMode && !context->googleReady && !AuthFields(savedConfig, "cloudnav-gdrive").empty()) {
-            SetDlgItemTextW(dialog, IDC_MIGRATION_GOOGLE_STATUS, L"Reconnect after upgrade");
-            SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS,
-                L"Reconnect Google Drive once to update this connection. Sign in to your own Google account.");
-        }
-        SendDlgItemMessageW(dialog, IDC_MIGRATION_PHASE, WM_SETFONT, reinterpret_cast<WPARAM>(context->theme.bold), TRUE);
-        RefreshPlan(*context);
-        if (context->quickSync) StartTask(*context, Task::QuickSync);
-        return TRUE;
-    }
-    if (!context) return FALSE;
-    if (message == WM_COMMAND) {
-        switch (LOWORD(wParam)) {
-        case IDC_MIGRATION_MODE:
-            if (!context->running && HIWORD(wParam) == CBN_SELCHANGE) {
-                const int selection = ComboBox_GetCurSel(GetDlgItem(dialog, IDC_MIGRATION_MODE));
-                if (selection < 0 || selection > 2) return TRUE;
-                context->mode = static_cast<SyncMode>(selection);
-                const bool saved = SaveSyncMode(context->demoMode, context->mode);
-                context->copied = false;
-                RefreshPlan(*context);
-                if (!saved) SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS,
-                    L"Transfer direction applied to this window, but the preference could not be saved.");
-            }
-            return TRUE;
-        case IDC_MIGRATION_ONEDRIVE_CONNECT: StartTask(*context, Task::AuthenticateOneDrive); return TRUE;
-        case IDC_MIGRATION_GOOGLE_CONNECT: StartTask(*context, Task::AuthenticateGoogle); return TRUE;
-        case IDC_MIGRATION_ANALYZE: StartTask(*context, Task::Analyze); return TRUE;
-        case IDC_MIGRATION_REPORT: {
-            if (context->running || !context->report.available) return TRUE;
-            ReportDialog report;
-            report.owner = context;
-            DialogBoxParamW(context->instance, MAKEINTRESOURCEW(IDD_MIGRATION_REPORT), dialog,
-                ReportDialogProc, reinterpret_cast<LPARAM>(&report));
-            return TRUE;
-        }
-        case IDC_MIGRATION_COPY: {
-            if (context->running || !context->analyzed || context->report.Count('!')) return TRUE;
-            StartTask(*context, Task::Copy);
-            return TRUE;
-        }
-        case IDC_MIGRATION_CUTOVER: {
-            if (context->running || !context->copied) return TRUE;
-            const bool passed = context->analyzed && context->copied && context->sawAnalyzeProgress && context->sawHistoryProgress && context->sawCopyProgress &&
-                !context->sawVerifyProgress && context->progressConsistent && context->cancellationConsistent &&
-                LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDC_MIGRATION_CUTOVER;
-            if (context->demoMode) WriteEvidence(context->demoResultPath, passed
-                ? "{\"passed\":true,\"copied\":true,\"progressConsistent\":true,\"cutoverPrimary\":true}"
-                : "{\"passed\":false}");
-            EndDialog(dialog, 2); return TRUE;
-        }
-        case IDCANCEL:
-            if (context->running) CancelTask(*context); else EndDialog(dialog, 1);
-            return TRUE;
-        default: break;
-        }
-    } else if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
-        return context->theme.Color(reinterpret_cast<HDC>(wParam));
-    } else if (message == WM_DRAWITEM) {
-        const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item && (item->CtlID == IDC_MIGRATION_ONEDRIVE_ICON || item->CtlID == IDC_MIGRATION_GOOGLE_ICON)) {
-            FillRect(item->hDC, &item->rcItem, context->theme.background);
-            context->images.Draw(item->hDC, item->rcItem, item->CtlID == IDC_MIGRATION_ONEDRIVE_ICON);
-            return TRUE;
-        }
-    } else if (message == WM_CLOSE) {
-        if (context->running) { context->closeRequested = true; CancelTask(*context); }
-        else EndDialog(dialog, 1);
-        return TRUE;
-    } else if (message == WM_MIGRATION_PROGRESS) {
-        auto* update = reinterpret_cast<ProgressUpdate*>(lParam);
-        if (context->cancelRequested) { delete update; return TRUE; }
-        const int previous = context->operationPercent;
-        update->percent = OperationProgressPercent(context->task, update->stage, update->percent,
-            update->syncMilestone, previous);
-        context->operationPercent = update->percent;
-        if (IsSyncTask(context->task)) {
-            if (update->title.empty()) update->title = update->stage == MigrationStage::Copying ? L"Applying sync plan" :
-                update->stage == MigrationStage::Verifying ? L"Checking cloud files" : MigrationStageTitle(update->stage);
-            update->title += L" — " + std::to_wstring(update->percent) + L"% overall";
-        }
-        SetMigrationProgress(*context, update->percent);
-        const auto title = update->title.empty() ? MigrationStageTitle(update->stage) : update->title.c_str();
-        SetDlgItemTextW(dialog, IDC_MIGRATION_PHASE, title);
-        SetDlgItemTextW(dialog, IDC_MIGRATION_STATS, update->statistics.c_str());
-        SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS, update->details.c_str());
-        RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        const HWND progressBar = GetDlgItem(dialog, IDC_MIGRATION_PROGRESS);
-        const bool consistent = ui::ControlText(dialog, IDC_MIGRATION_PHASE) == title &&
-            ui::ControlText(dialog, IDC_MIGRATION_DETAILS) == update->details &&
-            (!IsSyncTask(context->task) || (!context->indeterminate && update->percent >= previous && update->percent < 100 &&
-                (GetWindowLongPtrW(progressBar, GWL_STYLE) & PBS_MARQUEE) == 0 &&
-                SendMessageW(progressBar, PBM_GETPOS, 0, 0) == update->percent));
-        context->progressConsistent &= consistent;
-        if (update->stage == MigrationStage::History && update->statistics.find(L"files read — complete") != std::wstring::npos) {
-            context->sawHistoryProgress = consistent && ui::ControlText(dialog, IDC_MIGRATION_STATS) == update->statistics &&
-                update->statistics.find(L"OneDrive") == 0 && update->details.find(L"Google Drive") == 0 &&
-                update->details.find(L"files read — complete") != std::wstring::npos;
-            WriteMilestone(*context, L"history-progress.json", context->sawHistoryProgress);
-        }
-        if (update->stage == MigrationStage::Analyzing && update->percent >= 20 && !context->sawAnalyzeProgress) {
-            const HWND bar = GetDlgItem(dialog, IDC_MIGRATION_PROGRESS);
-            context->sawAnalyzeProgress = consistent && !context->indeterminate &&
-                (GetWindowLongPtrW(bar, GWL_STYLE) & PBS_MARQUEE) == 0 &&
-                SendMessageW(bar, PBM_GETPOS, 0, 0) == update->percent &&
-                update->title.find(std::to_wstring(update->percent) + L"%") != std::wstring::npos &&
-                ui::ControlText(dialog, IDC_MIGRATION_STATS) == update->statistics &&
-                update->statistics.find(L"OneDrive") == 0 && update->details.find(L"Google Drive") == 0;
-            WriteMilestone(*context, L"analysis-progress.json", context->sawAnalyzeProgress);
-        }
-        if (update->stage == MigrationStage::Copying && update->details.find(L"Waiting for transfer progress") == 0)
-            WriteMilestone(*context, L"copy-waiting.json", consistent && update->details.find(L"ETA unavailable") != std::wstring::npos);
-        if (update->stage == MigrationStage::Copying && update->details.find(L"Retrying after a Google Drive quota") == 0)
-            WriteMilestone(*context, L"copy-retrying.json", consistent && update->statistics.find(L"files processed") != std::wstring::npos);
-        if (update->stage == MigrationStage::Copying && update->percent >= 30 && !context->sawCopyProgress) {
-            context->sawCopyProgress = true;
-            WriteMilestone(*context, L"copy-progress.json", consistent);
-        }
-        if (update->stage == MigrationStage::Verifying && !context->sawVerifyProgress) {
-            context->sawVerifyProgress = true;
-            WriteMilestone(*context, L"verify-progress.json", consistent);
-        }
-        delete update;
-        return TRUE;
-    } else if (message == WM_MIGRATION_COMPLETE) {
-        auto* update = reinterpret_cast<CompletionUpdate*>(lParam);
-        update->cancelled = update->cancelled || context->cancelRequested.load();
-        if (update->cancelled) update->success = false;
-        const Task completedTask = update->task;
-        const bool authentication = completedTask == Task::AuthenticateOneDrive ||
-            completedTask == Task::AuthenticateGoogle;
-        if (context->worker) { CloseHandle(context->worker); context->worker = nullptr; }
-        context->running = false;
-        if (update->task == Task::Analyze || update->task == Task::QuickSync) {
-            context->sync = std::move(update->sync);
-            context->plan = std::move(update->plan);
-            context->report = std::move(update->report);
-            SetDlgItemTextW(dialog, IDC_MIGRATION_SUMMARY, context->report.Summary().c_str());
-            SetDlgItemTextW(dialog, IDC_MIGRATION_PLAN, CurrentPlanDetails(*context).c_str());
-        }
-        if (authentication) SetMigrationProgress(*context, 0);
-        else if (!update->success) SetMigrationProgress(*context, (std::max)(0, context->operationPercent));
-        if (update->success) {
-            if (update->task == Task::AuthenticateOneDrive || update->task == Task::AuthenticateGoogle) {
-                SetDlgItemTextW(dialog, IDC_MIGRATION_PHASE, L"1 / 2 — Analyze before copying");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_STATS, L"Analysis required after reconnecting");
-            }
-            if (update->task == Task::AuthenticateOneDrive) {
-                context->oneDriveReady = true; SetDlgItemTextW(dialog, IDC_MIGRATION_ONEDRIVE_STATUS, L"Connection saved");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS, L"OneDrive account connected.");
-            } else if (update->task == Task::AuthenticateGoogle) {
-                context->googleReady = true;
-                SetDlgItemTextW(dialog, IDC_MIGRATION_GOOGLE_STATUS, L"Connection saved");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS, L"Google Drive account connected.");
-            } else if (update->task == Task::Analyze) {
-                context->analyzed = true;
-                SetDlgItemTextW(dialog, IDC_MIGRATION_PLAN, CurrentPlanDetails(*context).c_str());
-                SetMigrationProgress(*context, 100);
-                const auto ignored = context->sync.ignoredGooglePaths.size();
-                SetDlgItemTextW(dialog, IDC_MIGRATION_PHASE, ignored ?
-                    L"1 / 2 — Analysis complete: ready, with duplicate paths ignored" :
-                    L"1 / 2 — Analysis complete: ready to copy");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_STATS, ignored ?
-                    (L"Analysis complete — " + std::to_wstring(ignored) +
-                        (ignored == 1 ? L" duplicate Google Drive path ignored" : L" duplicate Google Drive paths ignored")).c_str() :
-                    L"Analysis complete — no files transferred");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS, ignored ?
-                    L"CloudNav will skip every file at duplicate Google Drive paths and internal folder shortcuts. Open View details to see why each path was ignored." :
-                    L"Analysis complete. Choose a transfer direction and review the actions in View details.");
-            } else if (update->task == Task::Copy) {
-                context->copied = true;
-                SetMigrationProgress(*context, 100);
-                SetDlgItemTextW(dialog, IDC_MIGRATION_PHASE, context->mode == SyncMode::Bidirectional ? L"Synchronization complete" : L"2 / 2 — Copy complete");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_STATS, context->mode == SyncMode::Bidirectional ?
-                    L"100 % — cloud files checked after transfer, history saved" : L"100 % — copy complete with no errors reported");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS, L"You can now set up Windows folders or close this window.");
-            } else if (update->task == Task::QuickSync) {
-                context->copied = true;
-                SetMigrationProgress(*context, 100);
-                SetDlgItemTextW(dialog, IDC_MIGRATION_PHASE, L"Synchronization complete");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_STATS, L"Full sync complete");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS, L"The scheduled two-way sync settings completed successfully.");
-                SetDlgItemTextW(dialog, IDC_MIGRATION_PLAN,
-                    L"Access check passed · 10% deletion limit · both accounts synchronized.");
-            }
-        } else {
-            const bool review = update->task == Task::QuickSync && update->unattendedCode == 3;
-            SetDlgItemTextW(dialog, IDC_MIGRATION_PHASE, update->cancelled ? L"Operation cancelled." :
-                review ? L"Sync needs review" : L"Operation interrupted.");
-            SetDlgItemTextW(dialog, IDC_MIGRATION_STATS, review ? L"No files changed — review the plan before syncing" :
-                L"Operation stopped — no transfer running");
-            SendDlgItemMessageW(dialog, IDC_MIGRATION_PROGRESS, PBM_SETSTATE, update->cancelled ? PBST_PAUSED : PBST_ERROR, 0);
-            SetDlgItemTextW(dialog, IDC_MIGRATION_DETAILS,
-                            update->cancelled ? L"Analyze again to resume. Files already copied and archives are kept." : update->message.c_str());
-        }
-        if (update->task == Task::Copy && !context->demoMode) {
-            context->analyzed = false;
-            SetDlgItemTextW(dialog, IDC_MIGRATION_PLAN, L"Previous plan kept for reference. Analyze again before another transfer.");
-        }
-        const bool close = context->closeRequested;
-        delete update;
-        RefreshButtons(*context);
-        if (context->copied || context->analyzed)
-            SendMessageW(dialog, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(GetDlgItem(dialog,
-                context->quickSync && context->copied ? IDCANCEL :
-                context->copied ? IDC_MIGRATION_CUTOVER : IDC_MIGRATION_COPY)), TRUE);
-        if (context->analyzed && !context->copied)
-            WriteMilestone(*context, L"analysis-ready.json", context->sawAnalyzeProgress && !context->indeterminate &&
-                IsWindowEnabled(GetDlgItem(dialog, IDC_MIGRATION_COPY)) != FALSE);
-        if (context->report.complete) WriteMilestone(*context, L"analysis-summary.json",
-            ui::ControlText(dialog, IDC_MIGRATION_SUMMARY) == context->report.Summary() &&
-            IsWindowEnabled(GetDlgItem(dialog, IDC_MIGRATION_REPORT)) != FALSE);
-        if (context->copied && !context->quickSync)
-            WriteMilestone(*context, L"copied.json", LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDC_MIGRATION_CUTOVER);
-        if (context->cancelRequested) {
-            context->cancellationConsistent &= !context->copied &&
-                context->operationPercent < 100 && (!IsSyncTask(completedTask) || !context->indeterminate) &&
-                !IsWindowEnabled(GetDlgItem(dialog, IDC_MIGRATION_CUTOVER)) &&
-                ui::ControlText(dialog, IDC_MIGRATION_STATS) == L"Operation stopped — no transfer running";
-            WriteMilestone(*context, L"cancelled.json", context->cancellationConsistent);
-        }
-        if (authentication && !close) RestoreAuthenticationFocus(dialog, completedTask);
-        if (close) EndDialog(dialog, 1);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-}  // namespace
-
-MigrationResult ShowMigrationDialog(HWND owner, HINSTANCE instance, bool demoMode,
-                                    const std::wstring& demoResultPath, CloudFolderHandoff* handoff, bool quickSync) {
-    if (handoff) *handoff = {};
-    DialogContext context;
-    context.instance = instance;
-    context.demoMode = demoMode;
-    context.quickSync = quickSync;
-    context.demoResultPath = demoResultPath;
-    InitializeCriticalSection(&context.processLock);
-    const INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_CLOUD_MIGRATION), owner,
-                                           MigrationDialogProc, reinterpret_cast<LPARAM>(&context));
-    if (context.worker) { CancelTask(context); WaitForSingleObject(context.worker, 5000); CloseHandle(context.worker); }
-    DeleteCriticalSection(&context.processLock);
-    if (handoff && result == 2 && context.copied && context.mode == SyncMode::ToGoogle) {
-        handoff->copyCompleted = true;
-        try {
-            handoff->accountBinding = context.demoMode ? "demo" : context.sync.binding;
-            handoff->copyCompleted = context.demoMode || (!handoff->accountBinding.empty() && handoff->accountBinding == SyncBinding(context));
-        }
-        catch (...) { handoff->copyCompleted = false; }
-    }
-    return result == 2 ? MigrationResult::ConfigureFolders :
-        quickSync && context.copied ? MigrationResult::Synced : MigrationResult::Closed;
+std::unique_ptr<view::Page> CreateSyncPage(HWND owner, HINSTANCE instance, bool demo,
+        const std::wstring& demoResult, bool quick, int preview) {
+    return std::make_unique<SyncPage>(owner, instance, demo, demoResult, quick, preview);
 }
 
 std::string CurrentCloudAccountBinding() {
@@ -1903,7 +1410,9 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
     context.instance = instance;
     context.configPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\rclone.conf";
     context.logPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\scheduled-sync.log";
-    std::wstring resultPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\scheduled-sync-result.json";
+    const auto defaultConfig = context.configPath;
+    const auto defaultResult = LocalAppDataPath() + L"\\CloudNav\\Migration\\scheduled-sync-result.json";
+    std::wstring resultPath = defaultResult;
     std::wstring accessMarker, error;
     bool preview = false, publish = false;
     unsigned maxDeletePercent = 10;
@@ -1940,11 +1449,14 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
     } catch (const std::exception& e) { error = Utf8ToWide(e.what()); result = 1; }
     std::wstring unlockError;
     if (!ReleaseCloudLock(context, unlockError)) { error += L" Cloud lock release failed. " + unlockError; result = 1; }
+    const bool activityEligible = !preview && !publish && context.configPath == defaultConfig && resultPath == defaultResult;
     const SyncJson report = {{"version", CLOUDNAV_VERSION}, {"exitCode", result}, {"success", result == 0},
+        {"activityEligible", activityEligible},
         {"preview", preview}, {"publishedHistory", publish && result == 0}, {"elapsedMs", GetTickCount64() - started},
         {"oneDriveFiles", context.sync.oneDrive.size()}, {"googleDriveFiles", context.sync.google.size()},
         {"message", WideToUtf8(error)}};
     if (!WriteEvidence(resultPath, report.dump(2))) result = 1;
+    if (activityEligible) RecordActivity(true, context.mode, result, context.sync, context.plan);
     if (locked) ReleaseMutex(mutex);
     if (mutex) CloseHandle(mutex);
     DeleteCriticalSection(&context.processLock);
