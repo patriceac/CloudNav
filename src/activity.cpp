@@ -242,14 +242,17 @@ Run ScheduledReport(const Path& root) {
         run.result = code == 0 && report["success"] == true ? 0 : code == 2 || code == 3 ? static_cast<int>(code) : 1;
         if (run.result && report.contains("message") && report["message"].is_string())
             activity::Diagnose(run, report["message"].get_ref<const std::string&>());
+        const auto count = [&](const char* key) -> std::uint64_t {
+            const auto n = report.find(key);
+            return n != report.end() && n->is_number_unsigned() ? n->get<std::uint64_t>() : 0;
+        };
+        run.setDeferred(count("deferredOneDrive"), count("deferredGoogle"));
         if (run.reviewDeletions()) {
-            const auto count = [&](const char* key) -> std::uint64_t {
-                const auto n = report.find(key);
-                return n != report.end() && n->is_number_unsigned() ? n->get<std::uint64_t>() : 0;
-            };
-            run.plannedRemovals = count("plannedRemovals");
-            run.removeOneDrive = count("removeOneDrive");
-            run.removeGoogle = count("removeGoogle");
+            if (run.result != 0) {
+                run.plannedRemovals = count("plannedRemovals");
+                run.removeOneDrive = count("removeOneDrive");
+                run.removeGoogle = count("removeGoogle");
+            }
             run.oneDriveFiles = count("oneDriveFiles");
             run.googleDriveFiles = count("googleDriveFiles");
             if (report.contains("maxDeletePercent") && report["maxDeletePercent"].is_number_unsigned() &&
@@ -304,7 +307,7 @@ void DescribeDeletions(const Run& run, ActivityEntry& entry) {
         return std::wstring(value);
     };
     entry.remedy = Remedy::ReviewDeletions;
-    entry.status = L"Sync paused for review";
+    entry.status = run.result == 0 ? L"Deletions pending review" : L"Last sync stopped for review";
     entry.files = L"Needs review";
     entry.reason = pending ? L"Some deletions still need your approval." : L"The planned removals exceed the safety limit.";
     entry.details = L"No files were changed.";
@@ -326,12 +329,9 @@ void DescribeDeletions(const Run& run, ActivityEntry& entry) {
         entry.summary = run.plannedRemovals ? Files(run.plannedRemovals) + L" would be removed." :
             L"Review the proposed deletions before syncing.";
     }
-    if (pending) {
-        entry.details = run.result == 0 ? L"Approved changes were applied. Unchecked files were kept." :
-            L"Unchecked files are still waiting for review. No files were changed.";
-        if (run.plannedRemovals) entry.summary = sync_view::Number(run.plannedRemovals) +
-            (run.plannedRemovals == 1 ? L" deletion pending review." : L" deletions pending review.");
-    }
+    if (pending) entry.details = run.result == 0 ?
+        L"Other files continue syncing. These deletions need your approval." :
+        L"Unchecked files were awaiting review. No files were changed.";
 }
 
 ActivityEntry Describe(const Run& run) {
@@ -453,8 +453,7 @@ DashboardActivity ReadActivity(bool demoMode, int fixture) noexcept {
                 } else if (fixture==4) {
                     dashboard.nextRun=L"Next sync at 18:00";
                     last.completed=time(17,0,0);
-                    last.result=3; last.cause=Cause::RemovalLimit;
-                    last.plannedRemovals=last.removeOneDrive=40787;
+                    last.result=0; last.setDeferred(40787,0);
                     last.oneDriveFiles=49079; last.maxDeletePercent=10;
                 } else {
                     last.completed=time(15,58,24);
@@ -515,13 +514,9 @@ void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnaly
         run.copy = !scheduled && mode != SyncMode::Bidirectional;
         run.result = exitCode;
         run.account = analysis.binding.empty() ? AccountId(ReadConfig(root)) : analysis.binding;
-        if (!scheduled && exitCode == 0 && (analysis.deferredOneDrive || analysis.deferredGoogle)) {
-            run.cause = Cause::DeletionPending;
-            run.removeOneDrive = analysis.deferredOneDrive;
-            run.removeGoogle = analysis.deferredGoogle;
-        }
-        if (!scheduled && run.reviewDeletions()) {
-            run.maxDeletePercent = maxDeletePercent;
+        run.setDeferred(analysis.deferredOneDrive, analysis.deferredGoogle);
+        if (run.reviewDeletions() && (!scheduled || !exitCode)) {
+            if (!scheduled) run.maxDeletePercent = maxDeletePercent;
             run.oneDriveFiles = analysis.oneDrive.size();
             run.googleDriveFiles = analysis.google.size();
             if (exitCode) for (const auto& row : plan) {

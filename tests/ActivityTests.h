@@ -38,6 +38,14 @@ inline void TestActivity() {
     assert(!reviews.front().removeOneDrive && !reviews.front().removeGoogle); // Legacy total has no direction.
     safety.removeOneDrive = 40787;
     assert(Remember(reviews, safety) && !Remember(reviews, safety) && reviews.size() == 1);
+    safety.setDeferred(0, 7);
+    assert(safety.result == 3 && safety.cause == Cause::RemovalLimit && safety.removeOneDrive == 40787);
+    auto successful = worker;
+    successful.setDeferred(0, 0);
+    assert(!successful.reviewDeletions());
+    successful.setDeferred(40787, 2);
+    assert(successful.reviewDeletions() && successful.result == 0 && successful.files == 12);
+    assert(successful.plannedRemovals == 40789 && successful.removeGoogle == 2);
     Run deferred;
     Diagnose(deferred, "Deletion review pending.");
     deferred.result = 0;

@@ -401,12 +401,19 @@ struct SyncAnalysis {
     bool recovery = false;
     bool recoveryExpired = false;
     bool deletionReviewPending = false;
+    std::set<std::string> pendingDeletionPaths;
     size_t deferredOneDrive = 0, deferredGoogle = 0;
     std::string binding;
     std::string error;
     std::string baselineDocument;
     std::string sharedDocument;
     std::string historyBinding;
+
+    bool NeedsDeletionReview(const std::string& path) const {
+        // 2.0.3 recorded only the flag. Keep every proposed removal on hold
+        // until the first verified comparison records the individual paths.
+        return deletionReviewPending && (pendingDeletionPaths.empty() || pendingDeletionPaths.count(path));
+    }
 
     std::vector<SyncMove> Moves() const {
         if (!pendingMoves.empty()) return pendingMoves;
@@ -431,7 +438,7 @@ struct SyncAnalysis {
                 if (!key.empty()) contents[key].push_back(item.first);
             }
             for (const auto& old : before) {
-                if (moved.count(old.first) || FindIgnoredGooglePath(ignoredGooglePaths, old.first)) continue;
+                if (moved.count(old.first) || NeedsDeletionReview(old.first) || FindIgnoredGooglePath(ignoredGooglePaths, old.first)) continue;
                 const auto survivor = other.find(old.first), previous = otherBefore.find(old.first);
                 if (survivor == other.end() || previous == otherBefore.end() || !SyncSnapshotMatches(previous->second, survivor->second)) continue;
                 const auto& index = old.second.id.empty() ? contents : ids;
@@ -609,7 +616,21 @@ inline SyncInventory SyncBaselineInventory(const SyncInventory& inventory, const
     return result;
 }
 
-inline bool SyncBaselineUnchanged(const SyncAnalysis& analysis) {
+inline bool SyncBaselineUnchanged(const SyncAnalysis& analysis, const std::set<std::string>& deferred = {}) {
+    if (!analysis.complete || !analysis.hasBaseline || !analysis.hasSharedBaseline || analysis.recovery ||
+        analysis.deletionReviewPending != !deferred.empty() || analysis.pendingDeletionPaths != deferred) return false;
+    // Unchanged proposals keep their last verified pair. Avoid uploading the
+    // same history every hour while the user is deciding.
+    if (!deferred.empty()) {
+        auto od = SyncBaselineInventory(analysis.oneDrive, analysis.ignoredGooglePaths);
+        auto gd = analysis.google;
+        for (const auto& path : deferred) {
+            od.emplace(path, analysis.previousOneDrive.at(path));
+            gd.emplace(path, analysis.previousGoogle.at(path));
+        }
+        if (od != analysis.previousOneDrive || gd != analysis.previousGoogle) return false;
+    } else if (SyncBaselineInventory(analysis.oneDrive, analysis.ignoredGooglePaths) != analysis.previousOneDrive ||
+               analysis.google != analysis.previousGoogle) return false;
     // Upgrade legacy history with provider identities even when contents match.
     for (const auto& inventories : {std::make_pair(&analysis.oneDrive, &analysis.previousOneDrive),
         std::make_pair(&analysis.google, &analysis.previousGoogle)})
@@ -617,9 +638,7 @@ inline bool SyncBaselineUnchanged(const SyncAnalysis& analysis) {
             const auto previous = inventories.second->find(item.first);
             if (previous != inventories.second->end() && item.second.id != previous->second.id) return false;
         }
-    return analysis.complete && analysis.hasBaseline && analysis.hasSharedBaseline && !analysis.recovery && !analysis.deletionReviewPending &&
-        SyncBaselineInventory(analysis.oneDrive, analysis.ignoredGooglePaths) == analysis.previousOneDrive &&
-        analysis.google == analysis.previousGoogle;
+    return true;
 }
 
 inline std::vector<std::wstring> SyncInventoryArguments(const std::wstring& config, const std::wstring& remote,
@@ -667,10 +686,11 @@ inline std::uint64_t SyncPlannedBytes(const SyncAnalysis& analysis, const std::v
 // A held baseline keeps the previous verified pair for deferred paths. Older
 // workers must reject this version rather than delete those survivors.
 inline SyncJson SyncBaselineDocument(const std::string& binding, const SyncInventory& oneDrive,
-    const SyncInventory& google, bool reviewPending) {
+    const SyncInventory& google, bool reviewPending, const std::set<std::string>& paths = {}) {
     SyncJson baseline = {{"version", reviewPending ? 2 : 1}, {"binding", binding},
         {"oneDrive", SaveSyncInventory(oneDrive)}, {"google", SaveSyncInventory(google)}};
     if (reviewPending) baseline["deletionReviewPending"] = true;
+    if (!paths.empty()) baseline["pendingDeletionPaths"] = paths;
     return baseline;
 }
 
@@ -680,16 +700,19 @@ inline bool LoadSyncBaseline(const std::string& document, const std::string& bin
         const auto json = SyncJson::parse(document);
         std::string error;
         const bool held = json.value("deletionReviewPending", false);
+        const auto paths = json.value("pendingDeletionPaths", std::set<std::string>{});
         if (json.at("version") != (held ? 2 : 1) || json.at("binding") != binding ||
             !ReadSyncInventoryRows(json.at("oneDrive"), analysis.previousOneDrive, error) ||
             !ReadSyncInventoryRows(json.at("google"), analysis.previousGoogle, error)) return false;
         if (analysis.previousOneDrive.size() != analysis.previousGoogle.size()) return false;
+        for (const auto& path : paths) if (!held || !analysis.previousOneDrive.count(path)) return false;
         for (const auto& item : analysis.previousOneDrive) {
             const auto other = analysis.previousGoogle.find(item.first);
             if (other == analysis.previousGoogle.end() || !SyncEquivalent(item.second, other->second)) return false;
         }
         analysis.hasBaseline = true;
         analysis.deletionReviewPending = held;
+        analysis.pendingDeletionPaths = paths;
         return true;
     } catch (...) { return false; }
 }

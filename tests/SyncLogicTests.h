@@ -283,6 +283,17 @@ inline void RunSyncLogicTests() {
             assert(UnattendedSyncBlocker(resumed, {{"file", '+', SyncAction::MoveGoogle}}, 100) == "Deletion review pending.");
             assert(UnattendedSyncBlocker(resumed, {}, 100).empty());
         }
+        std::set<std::string> deferred;
+        assert(UnattendedSyncBlocker(loaded, recoveryPlan, 0, &deferred).empty() && deferred.size() == recoveryPlan.size());
+        const std::set<std::string> one{recoveryPlan.front().path};
+        const auto snapshot = SyncBaselineDocument("account-pair",loaded.previousOneDrive,loaded.previousGoogle,true,one);
+        const auto saved = SharedSyncState(snapshot,"reviewed",false);
+        auto nextRun = loaded;
+        assert(LoadSharedSyncState(saved,saved,"account-pair",nextRun));
+        deferred.clear();
+        assert(UnattendedSyncBlocker(nextRun,recoveryPlan,100,&deferred).empty() && deferred == one);
+        assert(!nextRun.NeedsDeletionReview("unrelated") && !UnattendedSyncBlocker(nextRun,
+            {recoveryPlan.front(),{"blocked",'!',SyncAction::Blocked}},0,&deferred).empty());
     }
     for (auto remove : {SyncAction::DeleteGoogle, SyncAction::DeleteOneDrive})
         assert(!UnattendedSyncBlocker(loaded, {{"file", '+', remove}}, 10).empty());

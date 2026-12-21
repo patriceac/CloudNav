@@ -120,6 +120,7 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
     analysis.recovery = true;
     analysis.recoveryExpired = false;
     analysis.deletionReviewPending = false;
+    analysis.pendingDeletionPaths.clear();
     analysis.pendingMoves.clear();
     analysis.archiveGenerations.clear();
     analysis.recoveryCopies.clear();
@@ -158,6 +159,7 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
         if (!LoadSyncBaseline(data.at("baseline").dump(), binding, analysis)) return false;
         // A crash between the two mirrored writes must not lose a hold.
         analysis.deletionReviewPending = reviewPending;
+        if (oneDrive != google) analysis.pendingDeletionPaths.clear();
         if (pending) {
             // Keep recovery explicit; expiry permits comparison with this validated baseline.
             analysis.hasBaseline = false;
@@ -181,22 +183,29 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
     } catch (...) { return false; }
 }
 
-inline std::string UnattendedSyncBlocker(const SyncAnalysis& analysis, const std::vector<SyncRow>& rows, unsigned maxDeletePercent) {
+// A caller that can omit removals receives the exact paths to leave pending.
+// Incomplete history and ambiguous items always stop the entire operation.
+inline std::string UnattendedSyncBlocker(const SyncAnalysis& analysis, const std::vector<SyncRow>& rows,
+    unsigned maxDeletePercent, std::set<std::string>* deferred = nullptr) {
     if (!analysis.complete) return "Account analysis did not finish.";
     if ((!analysis.hasBaseline || analysis.recovery) && !analysis.recoveryExpired && analysis.pendingMoves.empty()) return "Sync history needs review. Run a two-way sync in CloudNav first.";
     size_t od = 0, gd = 0;
     for (const auto& row : rows) {
         if (row.action == SyncAction::Blocked)
             return "Ambiguous paths prevent synchronization. No files were changed.";
-        if (analysis.deletionReviewPending && (IsArchiveDeletion(row.action) ||
-            row.action == SyncAction::MoveGoogle || row.action == SyncAction::MoveOneDrive))
+        if ((row.action == SyncAction::MoveGoogle || row.action == SyncAction::MoveOneDrive) &&
+            analysis.pendingMoves.empty() && analysis.NeedsDeletionReview(row.path))
             return "Deletion review pending.";
         od += row.action == SyncAction::DeleteOneDrive;
         gd += row.action == SyncAction::DeleteGoogle;
     }
-    if (od * 100.0 > analysis.oneDrive.size() * static_cast<double>(maxDeletePercent) ||
-        gd * 100.0 > analysis.google.size() * static_cast<double>(maxDeletePercent))
-        return "Removal limit exceeded. Review the plan in CloudNav.";
+    const bool overLimit = od * 100.0 > analysis.oneDrive.size() * static_cast<double>(maxDeletePercent) ||
+        gd * 100.0 > analysis.google.size() * static_cast<double>(maxDeletePercent);
+    for (const auto& row : rows) {
+        if (!IsArchiveDeletion(row.action) || (!overLimit && !analysis.NeedsDeletionReview(row.path))) continue;
+        if (!deferred) return overLimit ? "Removal limit exceeded. Review the plan in CloudNav." : "Deletion review pending.";
+        deferred->insert(row.path);
+    }
     return {};
 }
 

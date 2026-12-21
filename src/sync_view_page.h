@@ -132,13 +132,7 @@ class SyncPage final : public view::Page {
             state.sync = std::move(update.sync);
             state.plan = std::move(update.plan);
             plan.reset();
-            // Only a completed comparison stopped specifically for deletions is reviewable.
-            if (state.quickSync && !cancelled && update.unattendedCode == 3 && state.sync.complete &&
-                (update.message.find(L"Removal limit exceeded") == 0 || update.message.find(L"Deletion review pending") == 0) &&
-                plan.summary.count(sync_view::Group::Deletions)) {
-                interrupted = state.quickSync = false;
-                state.analyzed = reviewRequested = true;
-            }
+            if (state.copied) pendingDeletions = state.sync.deferredOneDrive + state.sync.deferredGoogle;
         } else if (update.task == Task::Copy) {
             plan.reset();
         }
@@ -170,9 +164,9 @@ class SyncPage final : public view::Page {
                 if (direction == SyncMode::Bidirectional && plan.summary.count(sync_view::Group::Deletions) &&
                     (reviewRequested || state.sync.deletionReviewPending)) plan.browse(sync_view::Group::Deletions);
             } else if (state.copied && pendingDeletions) {
-                phase = L"Selected changes applied";
+                phase = state.quickSync ? L"Other files synced" : L"Selected changes applied";
                 stats = sync_view::Files(pendingDeletions) + L" still awaiting deletion approval.";
-                details = L"Unchecked files are still in place. Review them when you’re ready.";
+                details = L"Other files continue syncing automatically. Review deletions when you’re ready.";
             }
             if (state.copied && !state.quickSync) WriteMilestone(state,L"copied.json",state.progressConsistent);
         }
@@ -417,7 +411,7 @@ public:
         const bool large = ready && summary.large();
         if (state.running)
             c.button({right-197,101,197,56},L"Cancel",[this]{cancel();},false,!state.cancelRequested);
-        else if (ready || (state.copied && !state.quickSync)) {
+        else if (ready || (state.copied && (!state.quickSync || pendingDeletions))) {
             const bool sync = direction == SyncMode::Bidirectional;
             const bool review = state.copied ? pendingDeletions > 0 : summary.count(Group::Deletions) > 0;
             const auto primary = review ? L"Review deletions" : state.copied ? L"Set up folders" : large ? (sync ? L"Review & sync" : L"Review & copy") :

@@ -305,7 +305,7 @@ void RunScreens(const std::wstring& executable) {
         {L"folders", L"1 pending change", L"03-Personal-folders.png"},
         {L"settings", L"Cloud clients", L"04-Settings.png"},
         {L"error", L"Google Drive authorization expired.", L"07-Dashboard-actionable-error.png"},
-        {L"review", L"Sync paused for review", L"10-Dashboard-review.png"},
+        {L"review", L"Deletions pending review", L"10-Dashboard-review.png"},
         {L"live", L"328 of 820 archive entries checked", L"08-Synchronization-ETA.png"}
     };
     for (const auto& screen : screens) {

@@ -51,6 +51,14 @@ struct Run {
     std::uint64_t plannedRemovals = 0, removeOneDrive = 0, removeGoogle = 0, oneDriveFiles = 0, googleDriveFiles = 0;
     unsigned maxDeletePercent = 101; // Older reports did not record the configured limit.
 
+    void setDeferred(std::uint64_t oneDrive, std::uint64_t google) {
+        if (result != 0 || (!oneDrive && !google)) return;
+        cause = Cause::DeletionPending;
+        removeOneDrive = oneDrive;
+        removeGoogle = google;
+        plannedRemovals = oneDrive + google;
+    }
+
     bool reviewDeletions() const {
         return (result == 3 && cause == Cause::RemovalLimit) ||
             ((result == 0 || result == 3) && cause == Cause::DeletionPending);
