@@ -11,8 +11,7 @@
 
 namespace cloudnav {
 
-// Work is identified by batch and source path, not rclone's traffic counters.
-// Those counters include retries and may even account for a file more than once.
+// Count logical work by batch and path. The engine's byte counters include retries.
 class TransferProgress {
 public:
     using Json = nlohmann::json;
@@ -25,16 +24,21 @@ public:
         int percent = 0;
         std::wstring text, details;
         double eta = -1;
+        bool batchEta = false;
     };
 
-    size_t AddBatch(const std::vector<File>& files, bool move = false) {
+    size_t AddBatch(const std::vector<File>& files, bool move = false, const wchar_t* label = nullptr) {
         Batch batch;
         batch.move = move;
+        batch.label = label ? label : move ? L"Moving files" : L"Copying files";
+        batch.remaining = files.size();
         for (const auto& file : files) {
             if (!batch.files.emplace(file.path, file).second) throw std::runtime_error("Duplicate progress path");
             if (file.bytes > (std::numeric_limits<std::uint64_t>::max)() - totalBytes_)
                 throw std::runtime_error("Transfer plan is too large");
             totalBytes_ += file.bytes;
+            batch.bytes += file.bytes;
+            if (!file.bytes) ++zeroFiles_;
             ++totalFiles_;
         }
         batches_.push_back(std::move(batch));
@@ -47,12 +51,23 @@ public:
         failed_.clear();
         engineErrors_ = false;
         googleQuota_ = false;
-        trafficBase_ = traffic_;
-        previousTraffic_ = 0;
         lastAdvance_ = now;
         lastLogical_ = static_cast<double>(completedBytes_);
-        // Keep whole-job history across subprocesses. A pause still expires it.
-        if (samples_.empty()) samples_.push_back({now, lastLogical_});
+        // A new provider or a different operation needs its own measured rate.
+        samples_.clear();
+        Sample(now);
+    }
+
+    size_t CompleteFolder(const std::string& path, double now) {
+        if (current_ >= batches_.size() || !batches_[current_].move || !SafeSyncPath(path)) return 0;
+        const auto& files = batches_[current_].files;
+        const auto prefix = path + "/";
+        const auto before = completedFiles_;
+        for (auto it = files.lower_bound(prefix); it != files.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+            Complete(it->first, now, false);
+        // One directory move says nothing about the speed of individual moves.
+        if (completedFiles_ != before) { samples_.clear(); Sample(now); }
+        return completedFiles_ - before;
     }
 
     void Log(const std::string& line, double now) {
@@ -70,15 +85,18 @@ public:
                 failed_.insert(path);
                 active_.erase(path);
             }
-            googleQuota_ |= message.find("RATE_LIMIT_EXCEEDED") != std::string::npos ||
+            googleQuota_ |= message.find("RATE_LIMIT_EXCEEDED") != std::string::npos || message.find("rateLimitExceeded") != std::string::npos ||
                 (message.find("googleapi") != std::string::npos && message.find("429") != std::string::npos);
             samples_.clear();
         }
         // INFO is emitted by the pinned engine only after copy verification.
         // A backup-dir move must never complete the copy that caused it.
         const bool copied = message.rfind("Copied (", 0) == 0 || message.rfind("Multi-thread Copied (", 0) == 0;
-        const bool moved = message.rfind("Moved (", 0) == 0;
-        if (level == "info" && (batch.move ? moved : copied)) Complete(path, now, false);
+        const bool moved = message.rfind("Moved (", 0) == 0 || message == "Deleted";
+        if (level == "info" && (batch.move ? moved : copied)) {
+            Complete(path, now, false);
+            Sample(now);
+        }
 
         const auto stats = json.find("stats");
         if (stats == json.end() || !stats->is_object()) return;
@@ -86,12 +104,8 @@ public:
             const auto value = object.find(key);
             return value != object.end() && value->is_number_unsigned() ? value->get<std::uint64_t>() : 0;
         };
-        const auto traffic = counter(*stats, "bytes");
-        if (traffic < previousTraffic_) trafficBase_ = traffic_;
-        previousTraffic_ = traffic;
-        traffic_ = traffic > (std::numeric_limits<std::uint64_t>::max)() - trafficBase_
-            ? (std::numeric_limits<std::uint64_t>::max)() : trafficBase_ + traffic;
         engineErrors_ = counter(*stats, "errors") > 0;
+        if (!engineErrors_ && failed_.empty()) googleQuota_ = false;
         active_.clear();
         const auto transferring = stats->find("transferring");
         if (transferring != stats->end() && transferring->is_array()) for (const auto& item : *transferring) {
@@ -111,7 +125,7 @@ public:
             for (const auto& file : batches_.at(current_).files) Complete(file.first, now, !batches_.at(current_).move);
             failed_.clear();
             engineErrors_ = false;
-        }
+        } else samples_.clear();
         active_.clear();
         Sample(now);
     }
@@ -121,38 +135,37 @@ public:
         Display display;
         auto currentBytes = completedBytes_;
         for (const auto& active : active_) currentBytes += active.second;
-        display.percent = (std::min)(99, MigrationPercent(currentBytes, totalBytes_, completedFiles_, totalFiles_));
-        display.text = std::to_wstring(display.percent) + L" % — " + std::to_wstring(completedFiles_) + L" / " +
-            std::to_wstring(totalFiles_) + L" files processed — " + FormatBytes(currentBytes) + L" / " + FormatBytes(totalBytes_);
+        display.percent = MigrationPercent(currentBytes, totalBytes_, completedFiles_, totalFiles_);
+        if (totalBytes_ && zeroFiles_) {
+            // A server-side move advances one operation even though it sends no bytes.
+            const auto operations = completedZero_ + (totalFiles_ - zeroFiles_) * (static_cast<double>(currentBytes) / totalBytes_);
+            display.percent = static_cast<int>(100 * operations / totalFiles_ + 0.5);
+        }
+        display.percent = (std::min)(99, display.percent);
+        display.text = std::to_wstring(completedFiles_) + L" of " + std::to_wstring(totalFiles_) +
+            (totalFiles_ == 1 ? L" file processed" : L" files processed");
+        if (totalBytes_) display.text += L" · " + FormatBytes(currentBytes) + L" of " + FormatBytes(totalBytes_);
+        if (skippedFiles_) display.text += L" (" + std::to_wstring(skippedFiles_) + L" skipped)";
         const bool retrying = engineErrors_ || !failed_.empty();
         const bool stalled = now - lastAdvance_ >= 15;
-        if (retrying) display.details = googleQuota_ ? L"Retrying after a Google Drive quota limit — ETA unavailable." :
-            L"Retrying failed transfers — ETA unavailable.";
-        else if (completedFiles_ == totalFiles_) display.details = L"Finishing — waiting for confirmation.";
+        if (retrying) display.details = googleQuota_ ? L"Retrying after a Google Drive quota limit…" : L"Retrying failed transfers…";
+        else if (current_ >= batches_.size() || !batches_[current_].remaining) display.details = L"Finishing — waiting for confirmation.";
         else if (stalled) display.details = L"Waiting for transfer progress — ETA unavailable.";
         else {
-            // Require sustained, recent logical progress. Raw speed/ETA and
-            // totalBytes are intentionally never used to predict completion.
-            if (samples_.size() >= 2 && samples_.back().time - samples_.front().time >= 30 &&
-                now - lastAdvance_ < 5) {
-                const auto& first = samples_.front();
-                const auto& last = samples_.back();
-                const double rate = (last.bytes - first.bytes) / (last.time - first.time);
-                const double remaining = static_cast<double>(totalBytes_) - last.bytes;
-                if (rate > 0 && remaining > 0) {
-                    const double eta = remaining / rate;
-                    if (std::isfinite(eta) && eta <= 7 * 24 * 3600) display.eta = eta;
-                }
-            }
-            if (display.eta < 0) display.details = L"Copying — estimating time remaining…";
+            const auto& batch = batches_[current_];
+            display.batchEta = batch.remaining < totalFiles_ - completedFiles_;
+            display.eta = Estimate(batch, currentBytes - completedBytes_, now);
+            display.details = batch.label + L" · ";
+            if (display.eta < 0) display.details += L"Estimating time left…";
+            else if (display.eta < 60) display.details += L"Under 1 min left for this step";
             else {
-                // Avoid a seconds-precise promise for a variable cloud transfer.
-                const double rounded = (std::max)(10.0, std::ceil(display.eta / 10.0) * 10.0);
-                display.details = L"Copying — about " + FormatEta(rounded).substr(4) + L" remaining for this plan.";
+                const auto minutes = static_cast<unsigned>(std::round(display.eta / 60));
+                display.details += L"About ";
+                if (minutes >= 60) display.details += std::to_wstring(minutes / 60) + L" h ";
+                if (minutes % 60) display.details += std::to_wstring(minutes % 60) + L" min ";
+                display.details += L"left for this step";
             }
         }
-        display.details += L"\r\nTraffic (includes retries): " + FormatBytes(traffic_);
-        if (skippedFiles_) display.details += L". Skipped by transfer rules: " + std::to_wstring(skippedFiles_) + L".";
         return display;
     }
 
@@ -164,16 +177,23 @@ public:
     size_t SkippedFiles() const { return skippedFiles_; }
 
 private:
-    struct Batch { std::map<std::string, File> files; bool move = false; };
-    struct SamplePoint { double time, bytes; };
+    struct Batch {
+        std::map<std::string, File> files;
+        std::wstring label;
+        size_t remaining = 0;
+        std::uint64_t bytes = 0;
+        bool move = false;
+    };
+    struct SamplePoint { double time, bytes; size_t files; };
     std::vector<Batch> batches_;
     size_t current_ = (std::numeric_limits<size_t>::max)();
     size_t totalFiles_ = 0, completedFiles_ = 0, skippedFiles_ = 0;
-    std::uint64_t totalBytes_ = 0, completedBytes_ = 0, traffic_ = 0, trafficBase_ = 0, previousTraffic_ = 0;
+    size_t zeroFiles_ = 0, completedZero_ = 0;
+    std::uint64_t totalBytes_ = 0, completedBytes_ = 0;
     std::map<std::string, std::uint64_t> active_;
     std::set<std::string> failed_;
     std::deque<SamplePoint> samples_;
-    double lastAdvance_ = 0, lastLogical_ = 0;
+    double lastAdvance_ = 0, lastLogical_ = 0, lastEstimate_ = -1, estimateTime_ = 0;
     bool engineErrors_ = false, googleQuota_ = false;
 
     void Complete(const std::string& path, double now, bool skipped) {
@@ -182,22 +202,70 @@ private:
         if (found == files.end() || found->second.complete) return;
         found->second.complete = true;
         completedBytes_ += found->second.bytes;
+        if (!found->second.bytes) ++completedZero_;
+        --batches_[current_].remaining;
+        batches_[current_].bytes -= found->second.bytes;
         ++completedFiles_;
         skippedFiles_ += skipped;
         failed_.erase(path);
         active_.erase(path);
+        if (skipped || now - lastAdvance_ >= 15) samples_.clear();
         lastAdvance_ = now;
-        if (skipped) samples_.clear();
     }
 
     void Sample(double now) {
         double logical = static_cast<double>(completedBytes_);
         for (const auto& active : active_) logical += static_cast<double>(active.second);
-        if (logical < lastLogical_ || now - lastAdvance_ >= 15) samples_.clear();
+        if (logical < lastLogical_ || now - lastAdvance_ >= 15 || engineErrors_ || !failed_.empty()) samples_.clear();
         if (logical > lastLogical_) lastAdvance_ = now;
         lastLogical_ = logical;
-        if (samples_.empty() || now - samples_.back().time >= 1) samples_.push_back({now, logical});
+        if (samples_.empty()) lastEstimate_ = -1;
+        if (samples_.empty() || now - samples_.back().time >= 1) samples_.push_back({now, logical, completedFiles_});
         while (samples_.size() > 1 && now - samples_.front().time > 90) samples_.pop_front();
+    }
+
+    double Estimate(const Batch& batch, std::uint64_t activeBytes, double now) {
+        if (samples_.size() < 2 || now - lastAdvance_ >= 5) return -1;
+        const auto& start = samples_.front();
+        const auto& end = samples_.back();
+        const double span = end.time - start.time;
+        if (span < 30) return -1;
+        const auto files = end.files - start.files;
+        const double bytes = end.bytes - start.bytes;
+        const auto left = batch.bytes - activeBytes;
+        double eta = -1;
+        if (!left && files >= 4) eta = span * batch.remaining / files;
+        else if (bytes > 0 && left) {
+            const double byBytes = span * left / bytes;
+            if (files < 4) {
+                // A few large files can progress for minutes without finishing one.
+                if (activeBytes && batch.remaining <= (std::max)(size_t{4}, active_.size())) eta = byBytes;
+            } else {
+                const double byFiles = span * batch.remaining / files;
+                // Fit each interval's share of elapsed time to its shares of files
+                // and bytes. Variation in file size reveals the per-file overhead.
+                double signal = 0, spread = 0;
+                const auto* prev = &start;
+                for (const auto& point : samples_) {
+                    if (point.time - prev->time < 5) continue;
+                    const double b = (point.bytes - prev->bytes) / bytes;
+                    const double diff = static_cast<double>(point.files - prev->files) / files - b;
+                    signal += diff * ((point.time - prev->time) / span - b);
+                    spread += diff * diff;
+                    prev = &point;
+                }
+                // Don't extrapolate tiny-file speeds to an unobserved large-file workload.
+                if (spread < 0.005 && (byBytes > 4 * byFiles || byFiles > 4 * byBytes)) return -1;
+                const double weight = spread < 0.005 ? 0.5 : std::clamp(signal / spread, 0.0, 1.0);
+                eta = byFiles * weight + byBytes * (1 - weight);
+            }
+        }
+        if (!std::isfinite(eta) || eta <= 0 || eta > 7 * 86400) return -1;
+        // Smooth changes in the predicted finish time, independent of UI refresh rate.
+        const double elapsed = now - estimateTime_;
+        if (lastEstimate_ > elapsed) eta += (lastEstimate_ - elapsed - eta) * std::exp(-elapsed / 8);
+        estimateTime_ = now;
+        return lastEstimate_ = eta;
     }
 };
 
@@ -215,9 +283,9 @@ inline TransferBatches PrepareTransferProgress(const SyncAnalysis& analysis, con
         oneDriveConflicts.push_back({row.path, analysis.oneDrive.at(row.path).size});
     }
     if (!googleConflicts.empty()) {
-        batches.conflicts[0] = progress.AddBatch(googleConflicts);
-        batches.conflicts[1] = progress.AddBatch(googleConflicts, true);
-        batches.conflicts[2] = progress.AddBatch(oneDriveConflicts);
+        batches.conflicts[0] = progress.AddBatch(googleConflicts, false, L"Copying to OneDrive");
+        batches.conflicts[1] = progress.AddBatch(googleConflicts, true, L"Renaming copies on Google Drive");
+        batches.conflicts[2] = progress.AddBatch(oneDriveConflicts, false, L"Copying to Google Drive");
     }
     for (const auto action : {SyncAction::ToGoogle, SyncAction::ToOneDrive, SyncAction::DeleteGoogle, SyncAction::DeleteOneDrive,
         SyncAction::MoveGoogle, SyncAction::MoveOneDrive}) {
@@ -225,7 +293,13 @@ inline TransferBatches PrepareTransferProgress(const SyncAnalysis& analysis, con
         const bool move = action == SyncAction::DeleteGoogle || action == SyncAction::DeleteOneDrive ||
             action == SyncAction::MoveGoogle || action == SyncAction::MoveOneDrive;
         for (const auto& row : rows) if (row.action == action) files.push_back({row.path, row.bytes});
-        if (!files.empty()) batches.actions[action] = progress.AddBatch(files, move);
+        if (files.empty()) continue;
+        const auto label = action == SyncAction::ToGoogle ? L"Copying to Google Drive" :
+            action == SyncAction::ToOneDrive ? L"Copying to OneDrive" :
+            action == SyncAction::DeleteGoogle ? L"Archiving on Google Drive" :
+            action == SyncAction::DeleteOneDrive ? L"Archiving on OneDrive" :
+            action == SyncAction::MoveGoogle ? L"Finishing moves on Google Drive" : L"Finishing moves on OneDrive";
+        batches.actions[action] = progress.AddBatch(files, move, label);
     }
     return batches;
 }

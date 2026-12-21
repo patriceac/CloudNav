@@ -10,6 +10,8 @@
 #include "ClientLogicTests.h"
 #include "AuthLogicTests.h"
 #include "TransferProgressTests.h"
+#include "TransferTuningTests.h"
+#include "ArchiveFoldersTests.h"
 #include "FolderRecoveryTests.h"
 #include "SyncViewTests.h"
 #include "ActivityTests.h"
@@ -28,6 +30,8 @@ int wmain() {
     cloudnav::RunSyncViewTests();
     TestActivity();
     TestTransferProgress();
+    cloudnav::TestTransferTuning();
+    TestArchiveFolders();
     TestFolderRecovery();
     TestClientManagementLogic();
     TestAuthLogic();

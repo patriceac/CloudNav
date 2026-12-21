@@ -668,7 +668,10 @@ void RunMigrationReport(const std::wstring& executable) {
     Press(page, L"Review & copy");
     const auto review = Window(app.process.dwProcessId, L"CloudNav — review changes");
     PostMessageW(review, TDM_CLICK_BUTTON, IDYES, 0);
-    Expect(page, L"Applying sync plan");
+    Expect(page, L"Syncing files");
+    Expect(page, L"Copying to Google Drive");
+    Require(!Shows(page, L"Traffic (") && !Shows(page, L"for this plan"), "technical transfer status is visible");
+    Capture(page, L"report-copying.png");
     ExpectButton(page, L"Set up folders");
     Press(page, L"Analyze again");
     ExpectButton(page, L"Cancel");

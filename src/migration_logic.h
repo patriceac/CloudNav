@@ -111,7 +111,7 @@ inline const wchar_t* MigrationStageTitle(MigrationStage stage) {
     switch (stage) {
     case MigrationStage::Connecting: return L"Connecting account…";
     case MigrationStage::Analyzing: return L"1 / 2 — Analyzing differences";
-    case MigrationStage::Copying: return L"2 / 2 — Applying the selected plan";
+    case MigrationStage::Copying: return L"2 / 2 — Copying files";
     case MigrationStage::Verifying: return L"3 / 3 — Checking copied files";
     case MigrationStage::History: return L"Checking sync history…";
     default: return L"Preparing operation…";

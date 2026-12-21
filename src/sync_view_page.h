@@ -88,9 +88,8 @@ class SyncPage final : public view::Page {
         const bool sync = IsSyncTask(state.task);
         state.operationPercent = OperationProgressPercent(state.task,update.stage,update.percent,update.syncMilestone,before);
         state.indeterminate = state.operationPercent < 0;
-        phase = update.title.empty() ? (sync && update.stage == MigrationStage::Copying ? L"Applying sync plan" :
+        phase = update.title.empty() ? (sync && update.stage == MigrationStage::Copying ? L"Syncing files" :
             sync && update.stage == MigrationStage::Verifying ? L"Checking cloud files" : MigrationStageTitle(update.stage)) : update.title;
-        if (sync) phase += L" — " + std::to_wstring(state.operationPercent) + L"% overall";
         stats = std::move(update.statistics);
         details = std::move(update.details);
         if (!state.demoMode) return;
@@ -107,7 +106,7 @@ class SyncPage final : public view::Page {
             if (details.find(L"Waiting for transfer progress") == 0)
                 WriteMilestone(state,L"copy-waiting.json",details.find(L"ETA unavailable") != std::wstring::npos);
             if (details.find(L"Retrying after a Google Drive quota") == 0)
-                WriteMilestone(state,L"copy-retrying.json",stats.find(L"files processed") != std::wstring::npos);
+                WriteMilestone(state,L"copy-retrying.json",stats.find(L"processed") != std::wstring::npos);
             if (state.operationPercent >= 30 && !state.sawCopyProgress) {
                 state.sawCopyProgress = true;
                 WriteMilestone(state,L"copy-progress.json",state.progressConsistent);
@@ -139,7 +138,7 @@ class SyncPage final : public view::Page {
         if (interrupted) {
             const bool review = state.quickSync && update.unattendedCode == 3;
             phase = cancelled ? L"Operation cancelled" : review ? L"Sync needs review" : L"Operation interrupted";
-            stats = review ? L"No files changed. Analyze again to review the plan." : L"No transfer running";
+            stats = review ? L"No files changed. Analyze again to review the changes." : L"No transfer running";
             details = cancelled ? L"Analyze again to resume. Files already copied and archives are kept." : update.message;
             if (cancelled) {
                 state.cancellationConsistent &= !state.copied && !canApply();
@@ -312,7 +311,7 @@ class SyncPage final : public view::Page {
             });
         } else c.text(391,808,705,L"Analysis does not transfer files.",25,400,Muted);
         if (!state.running && !state.plan.empty()) {
-            c.text(c.width-390,808+dy,295,state.copied ? L"View previous plan" : L"View results",26,400,Blue,Right);
+            c.text(c.width-390,808+dy,295,state.copied ? L"View changes" : L"View results",26,400,Blue,Right);
             c.chevron(c.width-72,808+dy,false,Blue);
             c.hit({c.width-390,781+dy,343,55},L"View results",[this]{plan.browse(sync_view::Group::All);});
             if (interrupted) {
@@ -432,7 +431,8 @@ public:
         else c.glyph(422,246,interrupted || ready ? 0xe7ba : 0xe895,49,interrupted || ready ? RGB(205,114,0) : Blue);
         c.text(474,237,right-502,phase,c.measure(phase,38,700) > right-510 ? 29 : 38,700);
         std::wstring subtitle = canAnalyze() ? L"Compare files before copying or syncing." : L"Select a cloud account to connect it.";
-        if (state.running) subtitle = state.indeterminate ? L"Connecting…" : std::to_wstring(state.operationPercent)+L"% complete";
+        if (state.running) subtitle = state.indeterminate ? L"Connecting…" :
+            std::to_wstring(state.operationPercent) + (IsSyncTask(state.task) ? L"% overall" : L"% complete");
         else if (ready) {
             subtitle = large ? Files(state.plan.size()) + L" compared   ·   " + Number(summary.changes) + L" changes   ·   " +
                 summary.size + L" to transfer" : Files(summary.changes) + L"   ·   " + summary.size;

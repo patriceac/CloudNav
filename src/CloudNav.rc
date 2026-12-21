@@ -10,7 +10,7 @@ IDI_CLOUDNAV ICON "CloudNav.ico"
 IDR_CLOUDNAV_LOGO RCDATA "../assets/CloudNav-icon.png"
 IDR_ONEDRIVE_LOGO RCDATA "../assets/onedrive-official.png"
 IDR_GOOGLE_DRIVE_LOGO RCDATA "../assets/google-drive-official.png"
-IDR_RCLONE_EXE RCDATA "../.third-party/rclone/v1.75.0-cloudnav.8/rclone.exe"
+IDR_RCLONE_EXE RCDATA "../.third-party/rclone/v1.75.0-cloudnav.9/rclone.exe"
 
 IDD_FOLDER_REVIEW DIALOGEX 0, 0, 540, 328
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU

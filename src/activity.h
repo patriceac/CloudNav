@@ -28,7 +28,7 @@ struct DashboardActivity {
     std::uint64_t started = 0, updated = 0, done = 0, total = 0, deadline = 0;
     int stage = -1, percent = -1, mode = 2;
     double eta = -1;
-    bool stale = false, manual = false, stepEta = false;
+    bool stale = false, manual = false, stepEta = false, batchEta = false;
     unsigned verifyingSeconds = 0;
 };
 
@@ -68,7 +68,7 @@ struct Run {
 // A two-way transfer still needs a fresh inventory and a history commit.
 // Include their duration only when we have comparable runs for this pair.
 inline void EstimateFinish(DashboardActivity& a, const std::vector<Run>& history, const std::string& account) {
-    if (a.stale || a.mode!=2 || (a.stage!=2 && a.stage!=3) || account.empty()) return;
+    if (a.stale || a.batchEta || a.mode!=2 || (a.stage!=2 && a.stage!=3) || account.empty()) return;
     unsigned samples=0, seconds=0;
     for (const auto& r:history) if (r.account==account && r.result==0 && !r.copy && r.verifySeconds && r.verifySeconds<86400) {
         seconds+=r.verifySeconds;

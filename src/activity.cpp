@@ -219,7 +219,8 @@ void ReadProgress(const Path& root, DashboardActivity& a, std::uint64_t limit) {
         if (manual && stale) return; // A GUI can outlive its sync.
         a.started = started; a.updated = updated; a.manual = manual; a.mode = mode;
         a.stage = stage; a.done = done; a.total = total; a.percent = percent;
-        a.stepEta = stage==1 || (stage==2 && mode==2);
+        a.batchEta = stage==2 && data.value("batchEta", false);
+        a.stepEta = stage==1 || (stage==2 && mode==2) || a.batchEta;
         a.verifyingSeconds = data.value("verifyingSeconds", 0u);
         a.stale = stale; a.eta = stale || eta < 0 || eta > 31536000 ? -1 : eta;
         if (!manual && a.running && limit) a.deadline = created + limit;

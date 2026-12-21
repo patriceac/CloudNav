@@ -30,9 +30,9 @@ inline void TestTransferProgress() {
     const auto running = p.Format(40);
     assert(p.TotalBytes() == 16050 && p.CompletedBytes() == 0);
     assert(running.percent == 25); // A large in-flight file advances the bar before completing.
-    assert(running.eta > 0 && running.eta < 200);
+    assert(running.batchEta && running.eta > 70 && running.eta < 71); // The next provider has no measured rate yet.
     assert(running.text.find(L"160.5") == std::wstring::npos); // engine total is irrelevant
-    assert(running.details.find(L"292") == std::wstring::npos);
+    assert(running.details == L"Copying files · About 1 min left for this step");
     assert(p.Format(60).eta < 0 && p.Format(60).details.find(L"Waiting for transfer progress") == 0);
 
     p.Log(R"json({"level":"error","object":"large.bin","msg":"Failed to copy: googleapi 403 RATE_LIMIT_EXCEEDED"})json", 61);
@@ -52,9 +52,9 @@ inline void TestTransferProgress() {
     p.EndBatch(true, 69);
     assert(p.SkippedFiles() == 1 && p.CopiedFiles() == 2 && p.CompletedBytes() == 11050);
     p.BeginBatch(second, 70);
-    p.Log(stats(100, 100), 71); // reset counters must retain earlier completed work/traffic
+    p.Log(stats(100, 100), 71); // Logical work survives a new batch, its old speed does not.
     assert(p.CompletedBytes() == 11050 && p.TotalBytes() == 16050);
-    assert(p.Format(71).details.find(L"58.7 KB") != std::wstring::npos);
+    assert(p.Format(71).eta < 0 && p.Format(71).text.find(L"1 skipped") != std::wstring::npos);
     p.EndBatch(false, 72);
     assert(p.CompletedFiles() == 3); // failed or cancelled subprocesses cannot resolve the rest
     p.Log(copied("large.bin"), 73);
@@ -70,6 +70,40 @@ inline void TestTransferProgress() {
     move.BeginBatch(move.AddBatch({{"archived", 0}}, true), 0);
     move.Log(R"json({"level":"info","object":"archived","msg":"Moved (server-side)"})json", 1);
     assert(move.CompletedFiles() == 1);
+
+    // At 3 seconds per file plus 1 second per byte the final two small files take 10 seconds.
+    TransferProgress mixed;
+    mixed.BeginBatch(mixed.AddBatch({{"a",2},{"b",7},{"c",2},{"d",7},{"e",2},{"f",2}}), 0);
+    mixed.Log(copied("a"), 5); mixed.Log(copied("b"), 15);
+    mixed.Log(copied("c"), 20); mixed.Log(copied("d"), 30);
+    assert(std::abs(mixed.Format(30).eta - 10) < 0.01);
+    TransferProgress unknown;
+    unknown.BeginBatch(unknown.AddBatch({{"a",1},{"b",1},{"c",1},{"d",1},{"huge",1000000}}), 0);
+    unknown.Log(copied("a"), 7); unknown.Log(copied("b"), 15);
+    unknown.Log(copied("c"), 22); unknown.Log(copied("d"), 30);
+    assert(unknown.Format(30).eta < 0); // No evidence yet for a very different remaining workload.
+
+    TransferProgress archiveMoves;
+    std::vector<SyncRow> actions = {{"copy",'+',SyncAction::ToGoogle,1000},
+        {"dir/a",'+',SyncAction::DeleteOneDrive},{"dir/sub/b",'+',SyncAction::DeleteOneDrive}};
+    for (int i=0; i<10; ++i) actions.push_back({"dir2/"+std::to_string(i),'+',SyncAction::DeleteOneDrive});
+    const auto work = PrepareTransferProgress({}, actions, archiveMoves);
+    archiveMoves.BeginBatch(work.actions.at(SyncAction::ToGoogle),0);
+    assert(archiveMoves.Format(0).details.find(L"Copying to Google Drive") == 0);
+    archiveMoves.Log(copied("copy"),1);
+    archiveMoves.EndBatch(true,1);
+    assert(archiveMoves.Format(1).percent < 10); // Twelve zero-byte moves are still outstanding.
+    const auto archiving = work.actions.at(SyncAction::DeleteOneDrive);
+    archiveMoves.BeginBatch(archiving,2);
+    assert(archiveMoves.CompleteFolder("dir",3)==2 && !archiveMoves.CompleteFolder("dir",3));
+    archiveMoves.BeginBatch(archiving,4);
+    for (int i=0; i<6; ++i) archiveMoves.Log(J{{"level","info"},{"object","dir2/"+std::to_string(i)},
+        {"msg","Moved (server-side)"}}.dump(),9+i*5.);
+    const auto remaining = archiveMoves.Format(34);
+    assert(remaining.eta==20 && !remaining.batchEta && remaining.details.find(L"Archiving on OneDrive") == 0);
+    assert(archiveMoves.CompletedFiles()==9 && archiveMoves.CompletedBytes()==1000);
+    archiveMoves.EndBatch(true,35);
+    assert(archiveMoves.CompletedFiles()==13 && archiveMoves.SkippedFiles()==0);
     TransferProgress malformed;
     malformed.BeginBatch(malformed.AddBatch({{"x", 1}}), 0);
     for (const auto* bad : {"{", "null", "[]", R"json({"stats":null})json", R"json({"stats":{"bytes":-1,"transferring":[{},null]}})json",

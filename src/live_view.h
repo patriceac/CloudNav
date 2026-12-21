@@ -44,7 +44,7 @@ std::uint64_t EstimatedEnd(const cloudnav::DashboardActivity& a) {
 void DrawEta(Canvas& c, const cloudnav::DashboardActivity& a) {
     const auto end=EstimatedEnd(a);
     const auto color=a.deadline && end>a.deadline ? Amber : Blue;
-    const auto prefix=!a.stepEta ? L"ETA " : a.stage==1 ? L"Archive ETA " : L"Transfer ETA ";
+    const auto prefix=!a.stepEta ? L"ETA " : a.stage==1 ? L"Archive ETA " : a.batchEta ? L"Step ETA " : L"Transfer ETA ";
     const auto label=end ? prefix+LocalClock(end,false,a.updated) : a.stale ? L"ETA unavailable" : L"Estimating…";
     const int size=c.measure(label,36,700)>350?28:36;
     c.text(1107,238,366,label,size,700,color,Right);

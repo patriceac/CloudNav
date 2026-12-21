@@ -41,6 +41,7 @@ foreach ($provider in @('onedrive', 'drive')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\${provider}_state_test.go") -Destination (Join-Path $source "backend\$provider\cloudnav_state_test.go")
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'rclone-cloudnav_test.go') -Destination (Join-Path $source 'lib\oauthutil\cloudnav_test.go')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cloudnav-inventory\archive.go') -Destination (Join-Path $source 'cmd\moveto\cloudnav.go')
 New-Item -ItemType Directory -Force (Split-Path -Parent $OutputPath) | Out-Null
 $savedCgo = $env:CGO_ENABLED
 $savedToolchain = $env:GOTOOLCHAIN
@@ -57,7 +58,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'OAuth callback regression test failed.' }
         & $go test ./lib/cloudnavinventory ./backend/onedrive ./backend/drive -run '^TestCloudNav' -count=1
         if ($LASTEXITCODE -ne 0) { throw 'Incremental inventory regression tests failed.' }
-        & $go build -trimpath -buildvcs=false -ldflags '-s -w -X github.com/rclone/rclone/fs.Version=v1.75.0-cloudnav.8' -o $OutputPath .
+        & $go build -trimpath -buildvcs=false -ldflags '-s -w -X github.com/rclone/rclone/fs.Version=v1.75.0-cloudnav.9' -o $OutputPath .
         if ($LASTEXITCODE -ne 0) { throw 'Patched rclone build failed.' }
     } finally { Pop-Location }
 } finally {

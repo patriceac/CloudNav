@@ -57,6 +57,10 @@ inline void TestActivity() {
     worker.account="pair"; worker.verifySeconds=45;
     EstimateFinish(live,{worker,worker},"other");
     assert(live.stepEta && live.eta==60);
+    live.batchEta=true;
+    EstimateFinish(live,{worker,worker},"pair");
+    assert(live.stepEta && live.eta==60);
+    live.batchEta=false;
     EstimateFinish(live,{worker,worker},"pair");
     assert(!live.stepEta && live.eta==105);
     for (unsigned i = 1; i < 100; ++i) {
