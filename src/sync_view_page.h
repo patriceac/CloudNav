@@ -375,6 +375,7 @@ public:
     }
     // A scheduled run may start while the confirmation dialog owns this page.
     bool leave() override { return !state.running && IsWindowEnabled(window); }
+    bool syncing() const override { return state.running && IsSyncTask(state.task); }
     bool close() override {
         if (!state.running) return true;
         state.closeRequested = true;

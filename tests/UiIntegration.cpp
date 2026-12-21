@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <cwctype>
@@ -189,8 +190,7 @@ void Press(HWND window, const std::wstring& label) {
 }
 
 // Address only the test process's popup. Do not send desktop-wide keyboard input.
-void Choose(HWND window, const std::wstring& label, int index, bool blocked = false) {
-    Press(window, label);
+void ChooseMenu(HWND window, int index, bool blocked, const wchar_t* screenshot = nullptr) {
     const auto thread = GetWindowThreadProcessId(window, nullptr);
     GUITHREADINFO info{sizeof(info)};
     Require(Wait([&] { return GetGUIThreadInfo(thread, &info) && info.hwndMenuOwner == window &&
@@ -201,6 +201,7 @@ void Choose(HWND window, const std::wstring& label, int index, bool blocked = fa
              h = FindWindowExW(nullptr, h, L"#32768", nullptr)) {
             if (GetWindowThreadProcessId(h, nullptr) != thread || !IsWindowVisible(h)) continue;
             menu = reinterpret_cast<HMENU>(SendMessageW(h, MN_GETHMENU, 0, 0));
+            if (menu && screenshot) Capture(h, screenshot);
             if (menu) return true;
         }
         return false;
@@ -229,8 +230,13 @@ void Choose(HWND window, const std::wstring& label, int index, bool blocked = fa
         Require(current == index, "wrong menu item highlighted");
         PostMessageW(window, WM_KEYDOWN, VK_RETURN, 1);
     }
-    Require(Wait([&] { return GetGUIThreadInfo(thread, &info) && !(info.flags & GUI_POPUPMENUMODE); }),
+    Require(Wait([&] { return !IsWindow(window) || (GetGUIThreadInfo(thread, &info) && !(info.flags & GUI_POPUPMENUMODE)); }),
         "selection menu did not close");
+}
+
+void Choose(HWND window, const std::wstring& label, int index, bool blocked = false) {
+    Press(window, label);
+    ChooseMenu(window, index, blocked);
 }
 
 // Demo windows save their positions too. Restore these preferences after the driver exits.
@@ -289,7 +295,9 @@ public:
         }
     }
     ~App() {
-        if (main) PostMessageW(main, WM_CLOSE, 0, 0);
+        DWORD pid = 0;
+        if (main && GetWindowThreadProcessId(main, &pid) && pid == process.dwProcessId)
+            PostMessageW(main, WM_COMMAND, IDM_TRAY_QUIT, 0);
         if (WaitForSingleObject(process.hProcess, 3000) != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 1);
         CloseHandle(process.hProcess);
     }
@@ -493,6 +501,36 @@ void Run(const std::wstring& executable) {
     Click(review, IDOK);
     ExpectButton(page, L"Pictures — C:\\Users\\Example\\My Drive\\Images");
     Require(!Button(page, L"Review changes"), "localized folder plan was not reset");
+}
+
+void RunTray(const std::wstring& executable) {
+    App app(executable, L"--demo-plan --demo-tray");
+    const HWND page = app.main;
+    const auto hide = [&] {
+        PostMessageW(page, WM_CLOSE, 0, 0);
+        Require(Wait([&] { return IsWindow(page) && !IsWindowVisible(page); }), "close did not hide to tray");
+    };
+    Press(page, L"Sync now");
+    Expect(page, L"16% overall");
+    hide();
+    PostMessageW(page, WM_CLOUDNAV_TRAY, 0, MAKELPARAM(NIN_SELECT, 1));
+    ExpectButton(page, L"Cancel");
+    hide();
+    PostMessageW(page, WM_COMMAND, IDM_TRAY_QUIT, 0);
+    const HWND confirm = Window(app.process.dwProcessId, L"CloudNav — quit");
+    Capture(confirm, L"tray-quit.png");
+    // Test the actual default action of the native task dialog.
+    PostMessageW(confirm, WM_KEYDOWN, VK_RETURN, 1);
+    Require(Wait([&] { return !IsWindow(confirm); }), "quit confirmation did not close");
+    PostMessageW(page, WM_COMMAND, IDM_TRAY_OPEN, 0);
+    Expect(page, L"Synchronization complete", 30000);
+    hide();
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    PostMessageW(page, WM_CLOUDNAV_TRAY, MAKEWPARAM(work.right - 150, work.bottom - 5), MAKELPARAM(WM_CONTEXTMENU, 1));
+    ChooseMenu(page, 2, false, L"tray-menu.png");
+    Require(WaitForSingleObject(app.process.hProcess, 5000) == WAIT_OBJECT_0, "idle tray quit did not exit");
+    app.main = nullptr;
 }
 
 void RunOneDrive(const std::wstring& executable) {
@@ -701,6 +739,7 @@ void RunHostGoogleReconnect(const std::wstring& executable) {
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2 && argc != 3) return 2;
     const bool screens = argc == 3 && std::wstring(argv[2]) == L"--screens";
+    const bool tray = argc == 3 && std::wstring(argv[2]) == L"--tray";
     const bool oneDrive = argc == 3 && std::wstring(argv[2]) == L"--onedrive";
     const bool migrationReport = argc == 3 && std::wstring(argv[2]) == L"--migration-report";
     const bool clients = argc == 3 && std::wstring(argv[2]) == L"--clients";
@@ -719,6 +758,7 @@ int wmain(int argc, wchar_t** argv) {
         Preference left(L"Software\\CloudNav", L"WindowLeft"), top(L"Software\\CloudNav", L"WindowTop");
         Preference direction(DemoKey, L"SyncDirection");
         if (screens) RunScreens(executable);
+        else if (tray) RunTray(executable);
         else if (oneDrive) RunOneDrive(executable);
         else if (hostGoogleReconnect) RunHostGoogleReconnect(executable);
         else if (auth) RunAuth(executable);
@@ -729,6 +769,7 @@ int wmain(int argc, wchar_t** argv) {
     } catch (const std::exception& exception) { error = exception.what(); }
     Gdiplus::GdiplusShutdown(token);
     const std::string json = error.empty() && screens ? "{\"passed\":true,\"screens\":11}" :
+        error.empty() && tray ? "{\"passed\":true,\"traySync\":true,\"quitConfirmation\":true}" :
         error.empty() && oneDrive ? "{\"passed\":true,\"startupDisabled\":true,\"uninstallSimulated\":true}" :
         error.empty() && hostGoogleReconnect ? "{\"passed\":true,\"host\":true,\"googleReconnect\":true,\"analysis\":true,\"copyStarted\":false}" : error.empty() && auth ? "{\"passed\":true,\"dialogFreeSetup\":true,\"singleAttemptGuard\":true,\"focusRestored\":true,\"cancelSetup\":true,\"simulated\":true}" : error.empty()
         ? (clients ? "{\"passed\":true,\"clientControls\":true,\"cancelPreservesState\":true,\"folderGuards\":true,\"downloadFailure\":true,\"simulated\":true}" : migrationReport ? "{\"passed\":true,\"summary\":true,\"filters\":true,\"partialResults\":true,\"staleReportCleared\":true,\"bounds\":true}" : "{\"passed\":true,\"visibility\":true,\"providerLabels\":true,\"unverifiedCopyDefault\":true,\"backupCopyGuard\":true,\"fullPaths\":true,\"selectedFoldersOnly\":true,\"safeConfirmation\":true,\"cancelPreservesPaths\":true,\"bounds\":true}")

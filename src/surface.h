@@ -40,6 +40,7 @@ struct Page {
     virtual ~Page() = default;
     virtual void paint(Canvas&) = 0;
     virtual bool leave() { return true; }
+    virtual bool syncing() const { return false; }
     virtual bool close() { return leave(); }
     virtual void scroll(int) {}
     virtual void key(UINT) {}

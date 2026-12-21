@@ -110,6 +110,8 @@ std::optional<CloudFolderHandoff> g_handoff;
 std::optional<Tab> g_pendingTab;
 AppState g_state;
 bool g_demoMode = false;
+bool g_demoTray = false, g_quitting = false;
+NOTIFYICONDATAW g_tray{sizeof(NOTIFYICONDATAW)};
 bool g_demoPlan = false;
 bool g_demoFailure = false;
 bool g_demoSafeOneDriveActions = false;
@@ -1335,10 +1337,89 @@ void CheckActivity() {
     });
 }
 
+void ShowCloudNav(HWND window) {
+    ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(GetLastActivePopup(window));
+    CheckActivity();
+}
+
+void AddTrayIcon(HWND window) {
+    if ((g_demoMode && !g_demoTray) || g_quitting) return;
+    g_tray.hWnd = window;
+    g_tray.uID = 1;
+    g_tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    g_tray.uCallbackMessage = WM_CLOUDNAV_TRAY;
+    g_tray.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(window, GCLP_HICONSM));
+    wcscpy_s(g_tray.szTip, kAppName);
+    if (Shell_NotifyIconW(NIM_ADD, &g_tray)) {
+        g_tray.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &g_tray);
+    } else if (!Shell_NotifyIconW(NIM_MODIFY, &g_tray)) {
+        g_tray.hWnd = nullptr;
+    }
+}
+
+void TrayMenu(HWND window, POINT point) {
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    MENUINFO style{sizeof(style)};
+    style.fMask = MIM_STYLE;
+    style.dwStyle = MNS_NOCHECK;
+    SetMenuInfo(menu, &style);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN, L"Open CloudNav");
+    SetMenuDefaultItem(menu, IDM_TRAY_OPEN, FALSE);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, L"Quit");
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &monitor) && point.y >= monitor.rcWork.bottom)
+        point.y = monitor.rcWork.bottom - 4;
+    SetForegroundWindow(window);
+    TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+    PostMessageW(window, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     LRESULT resultCode=0;
     if (surfaceMessage(window,message,wParam,lParam,resultCode)) return resultCode;
+    static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (taskbarCreated && message == taskbarCreated) {
+        AddTrayIcon(window);
+        if (!g_tray.hWnd && !g_quitting && !IsWindowVisible(window)) ShowCloudNav(window);
+        return 0;
+    }
     switch (message) {
+    case WM_CLOUDNAV_TRAY:
+        if (LOWORD(lParam) == NIN_SELECT || LOWORD(lParam) == NIN_KEYSELECT || lParam == WM_LBUTTONUP)
+            ShowCloudNav(window);
+        else if (LOWORD(lParam) == WM_CONTEXTMENU || lParam == WM_RBUTTONUP) {
+            POINT point{GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam)};
+            if (lParam == WM_RBUTTONUP || (point.x == -1 && point.y == -1)) GetCursorPos(&point);
+            TrayMenu(window, point);
+        }
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDM_TRAY_OPEN) {
+            ShowCloudNav(window);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDM_TRAY_QUIT && !g_quitting) {
+            if (!IsWindowEnabled(window)) { ShowCloudNav(window); return 0; }
+            if (g_page && g_page->syncing()) {
+                const bool hidden = !IsWindowVisible(window);
+                ShowCloudNav(window);
+                if (!cloudnav::ui::Confirm(window, L"CloudNav — quit", L"Stop the current sync and quit?",
+                    L"Files already copied will be kept. Choose Cancel to keep syncing.", L"Stop sync and quit", true)) {
+                    if (hidden && g_tray.hWnd) ShowWindow(window, SW_HIDE);
+                    return 0;
+                }
+            }
+            // Worker completion posts WM_CLOSE again after a graceful cancellation.
+            g_quitting = true;
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        break;
     case WM_OPEN_FOLDERS:
         if (g_handoff) Navigate(Tab::Folders,Remedy::None,&*g_handoff);
         return 0;
@@ -1391,7 +1472,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_TIMER:
         if (wParam==kActivityTimer) {
-            if (g_tab==Tab::Dashboard || g_tab==Tab::Sync || g_history) CheckActivity();
+            if (IsWindowVisible(window) && (g_tab==Tab::Dashboard || g_tab==Tab::Sync || g_history)) CheckActivity();
             return 0;
         }
         if (wParam == kClientProcessTimer && g_clientProcess && WaitForSingleObject(g_clientProcess, 0) == WAIT_OBJECT_0) {
@@ -1408,6 +1489,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         break;
     case WM_CREATE:
         g_window=window;
+        AddTrayIcon(window);
         UpdateControlsFromState();
         if (!g_demoMode) SetTimer(window,kActivityTimer,5000,nullptr);
         return 0;
@@ -1450,6 +1532,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         redraw(window);
         return 0;
     case WM_CLOSE:
+        if (!g_quitting && (!g_demoMode || g_demoTray)) {
+            if (!g_tray.hWnd) AddTrayIcon(window);
+            if (g_tray.hWnd) {
+                ShowWindow(window, SW_HIDE);
+                return 0;
+            }
+            if (g_page && g_page->syncing()) {
+                ShowWindow(window, SW_MINIMIZE);
+                return 0;
+            }
+        }
         if (g_page && !g_page->close()) return 0;
         if (g_stateBusy || g_activityThread.joinable()) {
             g_closeAfterState = true;
@@ -1478,6 +1571,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     case WM_DESTROY:
+        if (g_tray.hWnd) Shell_NotifyIconW(NIM_DELETE, &g_tray);
         if (g_clientProcess) { CloseHandle(g_clientProcess); g_clientProcess = nullptr; }
         PostQuitMessage(0);
         return 0;
@@ -1584,6 +1678,8 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
             g_demoSlowDetection = true;
         } else if (EqualsInsensitive(arguments[index], L"--demo")) {
             g_demoMode = true;
+        } else if (EqualsInsensitive(arguments[index], L"--demo-tray")) {
+            g_demoMode = g_demoTray = true;
         } else if (EqualsInsensitive(arguments[index], L"--demo-plan")) {
             g_demoMode = true;
             g_demoPlan = true;
@@ -1607,6 +1703,18 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     }
     if (arguments) {
         LocalFree(arguments);
+    }
+
+    if (!g_demoMode) {
+        if (HWND existing = FindWindowW(L"CloudNavWindow", CLOUDNAV_TITLE)) {
+            DWORD process = 0;
+            GetWindowThreadProcessId(existing, &process);
+            AllowSetForegroundWindow(process);
+            if (PostMessageW(existing, WM_COMMAND, IDM_TRAY_OPEN, 0)) {
+                CoUninitialize();
+                return 0;
+            }
+        }
     }
 
     INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
