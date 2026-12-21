@@ -104,6 +104,8 @@ std::array<bool,3> g_visibility{};
 std::wstring g_status;
 bool g_history = false, g_folderPreview = false, g_fixture = false;
 int g_syncPreview = 0, g_historyOffset = 0;
+int g_expanded = -2; // -2 opens the most recent failure by default, -1 collapses all.
+bool g_technical = false;
 std::optional<CloudFolderHandoff> g_handoff;
 std::optional<Tab> g_pendingTab;
 AppState g_state;
@@ -1319,6 +1321,7 @@ void DrawWindow(HWND window,HDC dc) {
     paintWindow(window, dc, g_tab, [](Tab tab){ Navigate(tab); }, [](Canvas& c) {
         if (g_history) History(c);
         else if (g_page) g_page->paint(c);
+        else if (g_tab == Tab::Sync) LiveSync(c);
         else if (g_tab == Tab::Settings) Settings(c);
         else Dashboard(c);
     });
@@ -1337,7 +1340,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     if (surfaceMessage(window,message,wParam,lParam,resultCode)) return resultCode;
     switch (message) {
     case WM_OPEN_FOLDERS:
-        if (g_handoff) Navigate(Tab::Folders,false,&*g_handoff);
+        if (g_handoff) Navigate(Tab::Folders,Remedy::None,&*g_handoff);
         return 0;
     case WM_REFRESH_STATE:
         RefreshState();
@@ -1345,7 +1348,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_ACTIVITY: {
         std::unique_ptr<cloudnav::DashboardActivity> result(reinterpret_cast<cloudnav::DashboardActivity*>(lParam));
         if (g_activityThread.joinable()) g_activityThread.join();
-        if (!g_stateBusy) g_activity=std::move(*result);
+        if (!g_stateBusy) ShowActivity(std::move(*result),false);
         redraw(window);
         if (g_closeAfterState) PostMessageW(window,WM_CLOSE,0,0);
         return 0;
@@ -1354,13 +1357,18 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         std::unique_ptr<StateResult> result(reinterpret_cast<StateResult*>(lParam));
         if (g_stateThread.joinable()) g_stateThread.join();
         g_stateBusy = false;
-        if (result->available) { g_state = std::move(result->state); g_activity = std::move(result->activity); g_stateReady = true; }
+        if (result->available) {
+            const bool first = !g_stateReady;
+            g_state = std::move(result->state);
+            g_stateReady = true;
+            ShowActivity(std::move(result->activity),first);
+        }
         UpdateControlsFromState();
         ShowStatus(result->message, result->error);
         if (g_closeAfterState) PostMessageW(window, WM_CLOSE, 0, 0);
         else if (g_pendingTab && g_stateReady) {
             const auto target=*g_pendingTab;
-            Navigate(target,false,g_handoff ? &*g_handoff : nullptr);
+            Navigate(target,Remedy::None,g_handoff ? &*g_handoff : nullptr);
         }
         return 0;
     }
@@ -1383,7 +1391,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_TIMER:
         if (wParam==kActivityTimer) {
-            if (g_tab==Tab::Dashboard || g_history) CheckActivity();
+            if (g_tab==Tab::Dashboard || g_tab==Tab::Sync || g_history) CheckActivity();
             return 0;
         }
         if (wParam == kClientProcessTimer && g_clientProcess && WaitForSingleObject(g_clientProcess, 0) == WAIT_OBJECT_0) {
@@ -1401,7 +1409,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CREATE:
         g_window=window;
         UpdateControlsFromState();
-        if (!g_demoMode) SetTimer(window,kActivityTimer,30000,nullptr);
+        if (!g_demoMode) SetTimer(window,kActivityTimer,5000,nullptr);
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mmi=reinterpret_cast<MINMAXINFO*>(lParam);
@@ -1434,7 +1442,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     case WM_KEYDOWN:
         if (g_history) {
-            if (wParam==VK_ESCAPE) g_history=false;
+            if (wParam==VK_ESCAPE) { g_history=false; g_expanded=-2; g_technical=false; }
             else if (wParam==VK_NEXT || wParam==VK_DOWN) ScrollHistory(1);
             else if (wParam==VK_PRIOR || wParam==VK_UP) ScrollHistory(-1);
         } else if (wParam==VK_F5 && !g_page) RefreshState();
@@ -1506,6 +1514,8 @@ namespace cloudnav::view {
 void openHistory(HWND owner) {
     g_history=true;
     g_historyOffset=0;
+    g_expanded=-1;
+    g_technical=false;
     CheckActivity();
     redraw(owner);
 }
@@ -1523,6 +1533,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     int argumentCount = 0;
+    int activityFixture = 0;
     wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
     if (arguments && argumentCount > 1 && EqualsInsensitive(arguments[1], L"--sync")) {
         const int result = cloudnav::RunScheduledCloudSync(instance, argumentCount, arguments);
@@ -1560,6 +1571,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
         if (EqualsInsensitive(arguments[index], L"--demo-screen") && index+1<argumentCount) {
             g_demoMode=g_fixture=true;
             const std::wstring screen=arguments[++index];
+            if (screen==L"live" || screen==L"error") activityFixture=screen==L"live"?1:2;
             if (screen==L"settings") g_firstTab=Tab::Settings;
             if (screen==L"folders") { g_firstTab=Tab::Folders; g_folderPreview=true; }
             if (screen==L"sync" || screen==L"summary" || screen==L"files") {
@@ -1600,7 +1612,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     InitCommonControlsEx(&controls);
     if (g_demoMode && !g_demoSlowDetection) {
         g_state = DetectState();
-        g_activity = cloudnav::ReadActivity(true);
+        g_activity = cloudnav::ReadActivity(true,activityFixture);
         g_stateReady = true;
     }
 
@@ -1635,6 +1647,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
     DwmSetWindowAttribute(g_window,DWMWA_WINDOW_CORNER_PREFERENCE,&corners,sizeof(corners));
     if (!g_fixture) RestoreWindowPosition(g_window);
+    if (activityFixture) ShowActivity(std::move(g_activity),true);
     if (g_demoMigration) g_firstTab=Tab::Sync;
     if (g_firstTab!=Tab::Dashboard) Navigate(g_firstTab);
     ShowWindow(g_window, showCommand);

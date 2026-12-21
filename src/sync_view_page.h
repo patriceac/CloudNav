@@ -296,13 +296,13 @@ class SyncPage final : public view::Page {
     void previewPlan(int preview);
 
 public:
-    SyncPage(HWND owner, HINSTANCE instance, bool demo, const std::wstring& demoResult, bool quick, int preview)
+    SyncPage(HWND owner, HINSTANCE instance, bool demo, const std::wstring& demoResult, Remedy action, int preview)
         : plan{owner,state.sync,state.plan,state.running}, window(owner) {
         state.dialog = owner;
         state.instance = instance;
         state.demoMode = demo || preview != 0;
         state.demoResultPath = demoResult;
-        direction = quick || preview ? SyncMode::Bidirectional : LoadSyncMode(state.demoMode);
+        direction = action == Remedy::Retry || action == Remedy::Analyze || preview ? SyncMode::Bidirectional : LoadSyncMode(state.demoMode);
         state.configPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\rclone.conf";
         state.logPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\migration.log";
         if (!state.demoMode) EnsureParentDirectory(state.configPath);
@@ -318,7 +318,10 @@ public:
             state.oneDriveReady = state.googleReady = false;
             phase = L"Unable to start synchronization";
             interrupted = true;
-        } else if (quick) start(Task::QuickSync);
+        } else if (action == Remedy::Retry) start(Task::QuickSync);
+        else if (action == Remedy::Analyze) start(Task::Analyze);
+        else if (action == Remedy::Google) start(Task::AuthenticateGoogle);
+        else if (action == Remedy::OneDrive) start(Task::AuthenticateOneDrive);
         else if (preview) previewPlan(preview);
     }
     ~SyncPage() override {

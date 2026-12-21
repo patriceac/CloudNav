@@ -27,6 +27,7 @@
 #include "migration_report.h"
 #include "sync_logic.h"
 #include "sync_state.h"
+#include "sync_progress.h"
 #include "transfer_progress.h"
 #include "auth_logic.h"
 #include "google_oauth_config.h"
@@ -97,6 +98,19 @@ struct CompletionUpdate {
     int unattendedCode = -1;
 };
 
+struct LiveSync {
+    std::wstring path;
+    FILETIME started{}, began{};
+    std::mutex guard;
+    ULONGLONG next = 0, verifying = 0;
+    unsigned VerifySeconds() const {
+        return verifying ? static_cast<unsigned>((GetTickCount64()-verifying)/1000) : 0;
+    }
+    enum Stage { Compare, Archives, Transfer, Verify } stage = Compare;
+    ArchiveProgress archives;
+    ~LiveSync() { if (!path.empty()) DeleteFileW(path.c_str()); }
+};
+
 struct DialogContext {
     HWND dialog = nullptr;
     HINSTANCE instance = nullptr;
@@ -120,6 +134,7 @@ struct DialogContext {
     std::vector<SyncRow> plan;
     SyncMode mode = SyncMode::ToGoogle;
     TransferProgress transferProgress;
+    std::unique_ptr<LiveSync> live;
     std::atomic<unsigned> statisticsUpdates = 0;
     std::atomic<unsigned> inventoryReads = 0;
     std::atomic<unsigned> processStarts = 0;
@@ -258,8 +273,75 @@ void PostProgress(DialogContext& context, int percent, MigrationStage stage,
 
 double ProgressTime() { return static_cast<double>(GetTickCount64()) / 1000.0; }
 
+bool WriteEvidence(const std::wstring& path, const std::string& json);
+
+// Only the local sync mutex owner publishes. Parallel readers may heartbeat
+// concurrently. Stage changes and archive completions occur on the worker.
+void PublishProgress(DialogContext& context, const TransferProgress::Display* transfer = nullptr) noexcept {
+    if (!context.live) return;
+    try {
+        auto& live = *context.live;
+        std::lock_guard<std::mutex> lock(live.guard);
+        const auto now = GetTickCount64();
+        if (now < live.next) return;
+        live.next = now + 1000;
+        std::uint64_t done = 0, total = 0, bytes = 0, totalBytes = 0;
+        double eta = -1;
+        int percent = -1;
+        if (live.stage == LiveSync::Archives) {
+            done = live.archives.done;
+            total = live.archives.total;
+            percent = static_cast<int>(100 * done / total);
+            eta = live.archives.Eta(ProgressTime());
+            if (context.dialog && !context.cancelRequested) {
+                auto* update = new ProgressUpdate{AnalysisProgressPercent(context.analysisMilestones), MigrationStage::History,
+                    std::to_wstring(done) + L" of " + std::to_wstring(total) + L" archive entries checked",
+                    eta >= 0 ? FormatEta(eta) + L" for this step" : L"Estimating time remaining…", L"Checking recovery archives"};
+                if (!PostMessageW(context.dialog, WM_MIGRATION_PROGRESS, 0, reinterpret_cast<LPARAM>(update))) delete update;
+            }
+        } else if (live.stage == LiveSync::Transfer && transfer) {
+            const auto& p = context.transferProgress;
+            done = p.CompletedFiles(); total = p.TotalFiles();
+            bytes = p.CompletedBytes(); totalBytes = p.TotalBytes();
+            percent = transfer->percent; eta = transfer->eta;
+        }
+        if (live.path.empty()) return;
+        FILETIME current{};
+        GetSystemTimeAsFileTime(&current);
+        const auto ticks = [](FILETIME t) { return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        WriteEvidence(live.path, SyncJson{{"pid", GetCurrentProcessId()}, {"started", ticks(live.started)},
+            {"began", ticks(live.began)}, {"updated", ticks(current)}, {"manual", context.dialog != nullptr},
+            {"mode", context.dialog ? context.mode : SyncMode::Bidirectional}, {"stage", live.stage},
+            {"done", done}, {"total", total}, {"percent", percent},
+            {"eta", eta}, {"verifyingSeconds",live.VerifySeconds()}, {"bytes", bytes}, {"totalBytes", totalBytes}}.dump());
+    } catch (...) {} // Progress reporting cannot abort the sync.
+}
+
+void StartProgress(DialogContext& context) noexcept {
+    try {
+        auto live = std::make_unique<LiveSync>();
+        FILETIME exit{}, kernel{}, user{};
+        if (!GetProcessTimes(GetCurrentProcess(), &live->started, &exit, &kernel, &user)) return;
+        GetSystemTimeAsFileTime(&live->began);
+        if (context.task == Task::Copy) live->stage = LiveSync::Transfer;
+        if (context.task != Task::Analyze)
+            live->path = LocalAppDataPath() + L"\\CloudNav\\Migration\\scheduled-sync-progress.json";
+        context.live = std::move(live);
+        PublishProgress(context);
+    } catch (...) {}
+}
+
+void ChangeStage(DialogContext& context, LiveSync::Stage stage) {
+    if (!context.live || context.live->stage == stage) return;
+    context.live->stage = stage;
+    if (stage==LiveSync::Verify) context.live->verifying=GetTickCount64();
+    context.live->next = 0;
+    PublishProgress(context);
+}
+
 void PostTransferProgress(DialogContext& context, TransferProgress& progress, double now) {
     const auto display = progress.Format(now);
+    PublishProgress(context, &display);
     if (!context.dialog) return;
     auto* update = new ProgressUpdate{display.percent, MigrationStage::Copying,
         IsSyncTask(context.task) ? L"Transfers: " + display.text : display.text, display.details};
@@ -407,6 +489,7 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
     std::string pending;
     size_t receivedFiles = 0;
     ULONGLONG lastInventoryUpdate = GetTickCount64();
+    ULONGLONG nextHeartbeat = listingStarted;
     char buffer[64 * 1024];
     DWORD read = 0;
     HANDLE log = (captured || privateOutput) ? INVALID_HANDLE_VALUE : CreateFileW(context.logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
@@ -416,6 +499,10 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
         // A blocking pipe read freezes progress during provider enumeration.
         // Poll availability so even a silent listing gets an honest heartbeat.
         const auto now = GetTickCount64();
+        if (!transferProgress && now >= nextHeartbeat) {
+            PublishProgress(context);
+            nextHeartbeat = now + 1000;
+        }
         if (privateOutput && now - listingStarted > 300000) {
             TerminateProcess(process.hProcess, ERROR_TIMEOUT);
         }
@@ -509,8 +596,6 @@ bool RunProcess(DialogContext& context, const std::vector<std::wstring>& argumen
     }
     return true;
 }
-
-bool WriteEvidence(const std::wstring& path, const std::string& json);
 
 std::string ReadSyncFile(const std::wstring& path) {
     std::ifstream file(path, std::ios::binary);
@@ -613,6 +698,28 @@ bool ConnectAccount(DialogContext& context, bool oneDrive, std::wstring& error) 
     return true;
 }
 
+// Only inspect new output from a failed, provider-specific probe. Never
+// forward raw engine output, paths, or credentials into the activity UI.
+const wchar_t* AccountHint(const std::wstring& log, std::uintmax_t start) noexcept {
+    try {
+        std::error_code ec;
+        const auto end = std::filesystem::file_size(log, ec);
+        if (ec || end <= start) return L"";
+        const auto count = (std::min<std::uintmax_t>)(8192, end - start);
+        std::ifstream input(log, std::ios::binary);
+        input.seekg(static_cast<std::streamoff>(end - count));
+        std::string tail(static_cast<size_t>(count), '\0');
+        if (!input.read(tail.data(), static_cast<std::streamsize>(count))) return L"";
+        const auto has = [&](const char* text) { return tail.find(text) != std::string::npos; };
+        if (has("invalid_grant") && (has("oauth2:") || has("AADSTS"))) return L" Account authorization expired.";
+        if (has("RATE_LIMIT_EXCEEDED") || has("rateLimitExceeded") || has("429 Too Many Requests"))
+            return L" Service quota exceeded.";
+        if (has("i/o timeout") || has("network is unreachable") || has("context deadline exceeded"))
+            return L" Network request timed out.";
+    } catch (...) {}
+    return L"";
+}
+
 template<class ReadAccount>
 bool ReadAccountsInParallel(DialogContext& context, ReadAccount readAccount, std::wstring& error, int count = 2) {
     const auto binding = SyncBinding(context);
@@ -630,9 +737,14 @@ bool ReadAccountsInParallel(DialogContext& context, ReadAccount readAccount, std
     std::vector<std::wstring> errors(count);
     const auto read = [&](int i) {
         bool ok = false;
+        const auto log = context.logPath + (i == 0 ? L".onedrive" : L".google");
+        std::error_code ec;
+        const auto before = std::filesystem::file_size(log, ec);
         try { ok = readAccount(i, configs.paths[i], errors[i]); }
         catch (const std::exception& e) { errors[i] = Utf8ToWide(e.what()); }
         if (!ok) context.listingFailed = true;
+        if (!ok && i < 2 && !errors[i].empty())
+            errors[i] += AccountHint(log, ec == std::errc::no_such_file_or_directory ? 0 : before);
         return ok;
     };
     std::vector<std::future<bool>> reads;
@@ -772,13 +884,15 @@ void LoadCurrentBaseline(DialogContext& context, SyncAnalysis& analysis) {
 
 bool SharedHistoryCommand(DialogContext& context, const std::vector<std::wstring>& command,
     std::wstring& error, std::string* output = nullptr, DWORD* code = nullptr, const std::wstring& config = {}) {
-    PostHistoryProgress(context, command[0] == L"cat" || command[1] == L"cloudnav-history" ? L"Reading shared sync history…" :
+    if (command[0] != L"lsjson") PostHistoryProgress(context, command[0] == L"cat" || command[1] == L"cloudnav-history" ? L"Reading shared sync history…" :
         command[0] == L"copyto" ? L"Saving shared sync history…" :
         command[1] == L"cloudnav-lock" ? L"Acquiring sync lock…" :
         command[1] == L"cloudnav-unlock" ? L"Releasing sync lock…" : L"Checking account identity…");
     auto args = command;
+    const auto log = command[1] == L"cloudnav-identity" ?
+        (command[2] == context.oneDrivePath ? L".onedrive" : L".google") : L".history";
     args.insert(args.end(), {L"--config", config.empty() ? context.configPath : config, L"--retries", L"1", L"--low-level-retries", L"2",
-        L"--contimeout", L"15s", L"--timeout", L"30s", L"--log-file", context.logPath + L".history"});
+        L"--contimeout", L"15s", L"--timeout", L"30s", L"--log-file", context.logPath + log});
     return RunProcess(context, args, MigrationStage::History, error, code, nullptr, output);
 }
 
@@ -864,15 +978,23 @@ bool RefreshSharedHistory(DialogContext& context, SyncAnalysis& analysis, std::w
 
 bool RecoverArchivedOverwrites(DialogContext& context, SyncAnalysis& analysis, std::wstring& error) {
     if (!analysis.recoveryExpired && analysis.pendingMoves.empty()) return true;
-    for (const auto& row : analysis.Plan(SyncMode::Bidirectional)) {
-        if (row.action != SyncAction::DeleteGoogle && row.action != SyncAction::DeleteOneDrive) continue;
+    const auto plan = analysis.Plan(SyncMode::Bidirectional);
+    const auto candidate = [](const SyncRow& row) {
+        return row.action == SyncAction::DeleteGoogle || row.action == SyncAction::DeleteOneDrive;
+    };
+    if (context.live && !analysis.archiveGenerations.empty()) {
+        context.live->archives.total = std::count_if(plan.begin(), plan.end(), candidate);
+        if (context.live->archives.total) ChangeStage(context, LiveSync::Archives);
+    }
+    for (const auto& row : plan) {
+        if (!candidate(row)) continue;
         const bool destinationOneDrive = row.action == SyncAction::DeleteGoogle;
         const auto& remote = destinationOneDrive ? context.oneDrivePath : context.googlePath;
         for (const auto& generation : analysis.archiveGenerations) {
             std::string output; DWORD code = 0;
             const auto path = remote + L".CloudNav-history/" + Utf8ToWide(generation) + L"/" + Utf8ToWide(row.path);
             if (!SharedHistoryCommand(context, {L"lsjson", path, L"--stat"}, error, &output, &code)) {
-                if (code != 3 && code != 4) return false;
+                if (code != 3 && code != 4) { error = L"Archive check: " + error; return false; }
                 error.clear(); continue;
             }
             if (SyncJson::parse(output).at("IsDir").get<bool>()) {
@@ -880,6 +1002,10 @@ bool RecoverArchivedOverwrites(DialogContext& context, SyncAnalysis& analysis, s
             }
             analysis.recoveryCopies.emplace(destinationOneDrive, row.path);
             break;
+        }
+        if (context.live && context.live->archives.total) {
+            context.live->archives.Complete(ProgressTime());
+            PublishProgress(context);
         }
     }
     return true;
@@ -953,6 +1079,7 @@ bool AcquireCloudLock(DialogContext& context, std::wstring& error) {
 
 bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
     if (context.cloudLockId.empty()) { error = L"The cloud sync lock is missing."; return false; }
+    ChangeStage(context, LiveSync::Transfer);
     const auto& rows = context.plan;
     const auto moves = context.mode == SyncMode::Bidirectional ? context.sync.Moves() : std::vector<SyncMove>{};
     const auto checkpoint = [&](const char* phase) {
@@ -1056,6 +1183,7 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
         !transfer(SyncAction::DeleteGoogle, gd, gd, true) || !transfer(SyncAction::DeleteOneDrive, od, od, true)) return false;
     if (!checkpoint("copy")) return false;
     if (context.mode == SyncMode::Bidirectional) {
+        ChangeStage(context, LiveSync::Verify);
         context.verificationMilestones = 0;
         PostSyncMilestone(context, 70, MigrationStage::Verifying, L"Checking cloud files");
         SyncAnalysis after;
@@ -1173,6 +1301,7 @@ DWORD WINAPI WorkerProc(void* parameter) {
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, context.demoMode ? nullptr : L"Global\\CloudNav.CloudSync");
     const DWORD lock = mutex ? WaitForSingleObject(mutex, 0) : WAIT_FAILED;
     const bool locked = lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED;
+    if (locked && !context.demoMode && (IsSyncTask(context.task) || context.task == Task::Analyze)) StartProgress(context);
     try {
     if (!locked) {
         error = L"Another CloudNav operation is using these accounts. Try again when it finishes.";
@@ -1333,8 +1462,10 @@ DWORD WINAPI WorkerProc(void* parameter) {
     if (!context.demoMode && IsSyncTask(context.task)) {
         const int result = context.cancelRequested ? 4 : success ? 0 : !locked ? 2 : unattendedCode == 3 ? 3 : 1;
         const bool quick = context.task == Task::QuickSync;
-        RecordActivity(false, context.mode, result, quick ? sync : context.sync, quick ? plan : context.plan);
+        RecordActivity(false, context.mode, result, quick ? sync : context.sync, quick ? plan : context.plan,
+                       WideToUtf8(error), context.live ? context.live->VerifySeconds() : 0);
     }
+    context.live.reset();
     if (locked) ReleaseMutex(mutex);
     if (mutex) CloseHandle(mutex);
     auto* completion = new CompletionUpdate{context.task, success, context.cancelRequested.load(), error,
@@ -1395,8 +1526,8 @@ void WriteMilestone(const DialogContext& context, const wchar_t* name, bool pass
 } // namespace
 
 std::unique_ptr<view::Page> CreateSyncPage(HWND owner, HINSTANCE instance, bool demo,
-        const std::wstring& demoResult, bool quick, int preview) {
-    return std::make_unique<SyncPage>(owner, instance, demo, demoResult, quick, preview);
+        const std::wstring& demoResult, Remedy action, int preview) {
+    return std::make_unique<SyncPage>(owner, instance, demo, demoResult, action, preview);
 }
 
 std::string CurrentCloudAccountBinding() {
@@ -1444,6 +1575,8 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
         if (!locked) { error = L"Another CloudNav operation is running. This scheduled run was skipped."; result = 2; }
         else {
             EnsureParentDirectory(context.logPath);
+            if (!preview && !publish && context.configPath == defaultConfig && resultPath == defaultResult)
+                StartProgress(context);
             result = RunUnattendedSync(context, preview, publish, accessMarker, maxDeletePercent, error);
         }
     } catch (const std::exception& e) { error = Utf8ToWide(e.what()); result = 1; }
@@ -1456,7 +1589,9 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
         {"oneDriveFiles", context.sync.oneDrive.size()}, {"googleDriveFiles", context.sync.google.size()},
         {"message", WideToUtf8(error)}};
     if (!WriteEvidence(resultPath, report.dump(2))) result = 1;
-    if (activityEligible) RecordActivity(true, context.mode, result, context.sync, context.plan);
+    if (activityEligible) RecordActivity(true, context.mode, result, context.sync, context.plan, {},
+                                         context.live ? context.live->VerifySeconds() : 0);
+    context.live.reset();
     if (locked) ReleaseMutex(mutex);
     if (mutex) CloseHandle(mutex);
     DeleteCriticalSection(&context.processLock);

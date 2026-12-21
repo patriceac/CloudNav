@@ -2,7 +2,7 @@
   <img src="assets/CloudNav-icon.png" width="132" alt="CloudNav icon">
 </p>
 
-# CloudNav 2.0.0
+# CloudNav 2.0.1
 
 CloudNav is a portable Windows 11 application for syncing OneDrive and Google Drive, managing personal folders and choosing what appears in File Explorer.
 
@@ -12,7 +12,8 @@ One standalone `.exe`, with no installer or additional application runtime.
 
 ## Using CloudNav
 
-- **Dashboard** shows saved cloud connections, the Windows sync schedule and recent results. **View history** opens the local log. CloudNav keeps up to 64 summaries per Windows user in `%LOCALAPPDATA%\CloudNav\Migration\activity.json` and displays entries for the current account pair. Older results may lack file counts and sizes.
+- **Dashboard** shows saved cloud connections, the Windows sync schedule and recent results. Expand a result for details and suggested next steps. **View history** opens the local log. CloudNav keeps up to 64 summaries per Windows user in `%LOCALAPPDATA%\CloudNav\Migration\activity.json` and displays entries for the current account pair. Older results may lack file counts and sizes.
+- When a sync is already running, CloudNav opens its live **Synchronization** view. **View progress** returns to it from the dashboard. The active step shows measured progress and an estimated finish when the rate is stable. A step estimate excludes subsequent work. Closing the viewer leaves the background run alone.
 - **Synchronization** lets you connect accounts, choose a direction and analyze the plan. Up to four changes appear directly. Larger plans and plans with blocked or ignored items open as a summary. Open a group to expand folders, filter actions or search names and paths with **Ctrl+F**. **Back to summary** returns to the same analysis.
 - **Personal folders** previews the new locations for Desktop, Documents, Pictures, Downloads, Music and Videos. Use **Review changes** to check the full paths and confirm.
 - **Settings** controls Explorer visibility, OneDrive startup and cloud client installation.

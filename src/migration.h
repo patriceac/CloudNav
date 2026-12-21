@@ -11,9 +11,10 @@ struct CloudFolderHandoff {
 
 namespace cloudnav {
 
+enum class Remedy;
 namespace view { struct Page; }
 std::unique_ptr<view::Page> CreateSyncPage(HWND owner, HINSTANCE instance, bool demo,
-    const std::wstring& demoResult, bool quick, int preview);
+    const std::wstring& demoResult, Remedy action, int preview);
 std::string CurrentCloudAccountBinding();
 int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments);
 int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath);

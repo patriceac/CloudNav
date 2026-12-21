@@ -16,10 +16,11 @@
 
 namespace cloudnav {
 namespace activity {
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Run, completed, files, bytes, result, scheduled, copy, measured, account)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Run, completed, files, bytes, result, scheduled, copy, measured, account, cause, engineCode, verifySeconds)
 }
 namespace {
 using activity::Run;
+using activity::Cause;
 using Microsoft::WRL::ComPtr;
 using Path = std::filesystem::path;
 
@@ -61,11 +62,31 @@ std::wstring When(const SYSTEMTIME& local, const wchar_t* today) {
     return std::wstring(date) + L" at " + Clock(local);
 }
 
-std::wstring Frequency(IRegisteredTask* task) {
+std::uint64_t ExecutionLimit(ITaskDefinition* definition) {
+    ComPtr<ITaskSettings> settings;
+    BSTR interval = nullptr;
+    if (FAILED(definition->get_Settings(&settings)) || FAILED(settings->get_ExecutionTimeLimit(&interval)) || !interval) return 0;
+    const std::wstring text(interval);
+    SysFreeString(interval);
+    if (text.compare(0, 2, L"PT") != 0) return 0;
+    std::uint64_t seconds = 0;
+    for (const wchar_t* p = text.c_str() + 2; *p;) {
+        wchar_t* unit = nullptr;
+        const auto count = wcstoul(p, &unit, 10);
+        if (unit == p || count > 31536000 || (*unit != L'H' && *unit != L'M' && *unit != L'S')) return 0;
+        seconds += static_cast<std::uint64_t>(count) * (*unit == L'H' ? 3600 : *unit == L'M' ? 60 : 1);
+        p = unit + 1;
+    }
+    return seconds * 10000000ULL;
+}
+
+std::wstring Frequency(IRegisteredTask* task, std::uint64_t& limit) {
     ComPtr<ITaskDefinition> definition;
     ComPtr<ITriggerCollection> triggers;
     LONG count = 0;
-    if (SUCCEEDED(task->get_Definition(&definition)) && SUCCEEDED(definition->get_Triggers(&triggers)) &&
+    if (FAILED(task->get_Definition(&definition))) return L"Scheduled";
+    limit = ExecutionLimit(definition.Get());
+    if (SUCCEEDED(definition->get_Triggers(&triggers)) &&
         SUCCEEDED(triggers->get_Count(&count))) {
         for (LONG i = 1; i <= count; ++i) {
             ComPtr<ITrigger> trigger;
@@ -90,7 +111,7 @@ std::wstring Frequency(IRegisteredTask* task) {
 
 // Task Scheduler returns local DATE values. Compare its start time to the last
 // completed run to catch a crash before the worker could replace its report.
-Run Schedule(DashboardActivity& dashboard) {
+Run Schedule(DashboardActivity& dashboard, std::uint64_t& limit) {
     ComPtr<ITaskService> scheduler;
     const VARIANT empty = {};
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&scheduler))) ||
@@ -118,7 +139,7 @@ Run Schedule(DashboardActivity& dashboard) {
         dashboard.nextRun = L"No upcoming sync";
         dashboard.frequency = L"Disabled";
     } else {
-        dashboard.frequency = Frequency(task.Get());
+        dashboard.frequency = Frequency(task.Get(), limit);
         if (SUCCEEDED(task->get_NextRunTime(&date)) && date > 0 && VariantTimeToSystemTime(date, &local)) {
             const auto time = When(local, L"at ");
             dashboard.nextRun = L"Next sync " + time;
@@ -138,10 +159,10 @@ Run Schedule(DashboardActivity& dashboard) {
     return run;
 }
 
-Run ScheduledReport(const Path& root) {
+SyncJson ReadReport(const Path& path, std::uint64_t& written) {
     // Read the time and body from one file handle, even while the next run
     // atomically replaces the report. Inventory counts are not transfer totals.
-    const HANDLE file = CreateFileW((root / L"scheduled-sync-result.json").c_str(), GENERIC_READ,
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return {};
     FILETIME stamp = {};
@@ -150,9 +171,63 @@ Run ScheduledReport(const Path& root) {
     const bool read = GetFileTime(file, nullptr, nullptr, &stamp) && ReadFile(file, text, sizeof(text), &length, nullptr);
     CloseHandle(file);
     if (!read) return {};
-    const auto report = SyncJson::parse(text, text + length, nullptr, false);
+    written = Ticks(stamp);
+    return SyncJson::parse(text, text + length, nullptr, false);
+}
+
+// A PID may have been reused. Match the executable and its creation time before
+// showing another process's progress. The current window owns its manual UI.
+bool LiveWorker(DWORD pid, std::uint64_t started) {
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    const HANDLE worker = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!worker) return false;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    wchar_t image[32768] = {};
+    DWORD size = ARRAYSIZE(image);
+    const bool live = GetProcessTimes(worker, &created, &exited, &kernel, &user) && Ticks(created) == started &&
+        QueryFullProcessImageNameW(worker, 0, image, &size) && WaitForSingleObject(worker, 0) == WAIT_TIMEOUT;
+    CloseHandle(worker);
+    const auto name = wcsrchr(image, L'\\');
+    return live && name && _wcsicmp(name + 1, L"CloudNav.exe") == 0;
+}
+
+void ReadProgress(const Path& root, DashboardActivity& a, std::uint64_t limit) {
+    std::uint64_t written = 0;
+    const auto data = ReadReport(root / L"scheduled-sync-progress.json", written);
+    if (!data.is_object()) return;
+    try {
+        const auto created = data.at("started").get<std::uint64_t>();
+        if (!LiveWorker(data.at("pid").get<DWORD>(), created)) return;
+        const auto began = data.value("began", 0ULL);
+        const auto started = (std::max)(began, created);
+        const auto updated = data.at("updated").get<std::uint64_t>();
+        const auto manual = data.value("manual", false);
+        const auto mode = data.value("mode", 2);
+        const auto stage = data.at("stage").get<int>();
+        const auto done = data.value("done", 0ULL), total = data.value("total", 0ULL);
+        const auto percent = data.value("percent", -1);
+        const auto eta = data.value("eta", -1.0);
+        FILETIME time{};
+        GetSystemTimeAsFileTime(&time);
+        const auto now = Ticks(time);
+        if (updated < started || updated > now || stage < 0 || stage > 3 ||
+            mode < 0 || mode > 2 || percent < -1 || percent > 100) return;
+        const bool stale = now - updated > 15ULL * 10000000;
+        if (manual && stale) return; // A GUI can outlive its sync.
+        a.started = started; a.updated = updated; a.manual = manual; a.mode = mode;
+        a.stage = stage; a.done = done; a.total = total; a.percent = percent;
+        a.stepEta = stage==1 || (stage==2 && mode==2);
+        a.verifyingSeconds = data.value("verifyingSeconds", 0u);
+        a.stale = stale; a.eta = stale || eta < 0 || eta > 31536000 ? -1 : eta;
+        if (!manual && a.running && limit) a.deadline = created + limit;
+        a.running = true;
+    } catch (const SyncJson::exception&) {} // A malformed snapshot must not hide activity.
+}
+
+Run ScheduledReport(const Path& root) {
     Run run;
-    run.completed = Ticks(stamp);
+    const auto report = ReadReport(root / L"scheduled-sync-result.json", run.completed);
+    if (!run.completed) return {};
     run.scheduled = true;
     run.result = 5; // No trustworthy transfer result.
     if (!report.is_object()) return run;
@@ -162,6 +237,8 @@ Run ScheduledReport(const Path& root) {
     if (report.contains("exitCode") && report["exitCode"].is_number_integer() && report.contains("success")) {
         const auto code = report["exitCode"].get<long long>();
         run.result = code == 0 && report["success"] == true ? 0 : code == 2 || code == 3 ? static_cast<int>(code) : 1;
+        if (run.result && report.contains("message") && report["message"].is_string())
+            activity::Diagnose(run, report["message"].get_ref<const std::string&>());
     }
     return run;
 }
@@ -209,9 +286,15 @@ ActivityEntry Describe(const Run& run) {
     SYSTEMTIME utc = {}, local = {};
     if (FileTimeToSystemTime(&time, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
         entry.time = Clock(local);
+        if (!entry.success) entry.time += (local.wSecond < 10 ? L":0" : L":") + std::to_wstring(local.wSecond);
         entry.when = When(local, L"Today at ");
     }
     entry.size = L"—";
+    if (!entry.success) {
+        entry.remedy = Remedy::Analyze;
+        entry.technical = L"CloudNav exit code " + std::to_wstring(run.result);
+        if (run.engineCode >= 0) entry.technical += L"  ·  rclone exit code " + std::to_wstring(run.engineCode);
+    }
     switch (run.result) {
     case 0:
         entry.status = run.copy ? L"Last copy successful" : L"Last sync successful";
@@ -227,35 +310,94 @@ ActivityEntry Describe(const Run& run) {
         break;
     case 2:
         entry.status = L"Sync skipped"; entry.files = L"Skipped";
-        entry.details = L"Another CloudNav operation was already running.";
+        entry.reason = L"Another CloudNav operation was already running.";
+        entry.details = L"Retry when the other operation finishes.";
+        if (run.scheduled) entry.remedy = Remedy::Retry;
         break;
     case 3:
         entry.status = L"Sync needs review"; entry.files = L"Needs review";
-        entry.details = L"Open Detailed sync to check the plan before retrying.";
+        entry.reason = run.cause == Cause::Marker ? L"The access marker is missing from an account." :
+            run.cause == Cause::RemovalLimit ? L"The planned removals exceed the safety limit." :
+            run.cause == Cause::Ambiguous ? L"Some file paths are ambiguous." :
+            run.cause == Cause::History ? L"CloudNav could not verify the shared sync history." :
+            L"A safety check stopped this sync.";
+        entry.details = run.cause == Cause::Marker ? L"Check the selected accounts and restore the missing marker." :
+            L"Analyze again and review the plan before syncing.";
         break;
     case 4:
         entry.status = run.copy ? L"Copy cancelled" : L"Sync cancelled"; entry.files = L"Cancelled";
+        entry.reason = L"The operation was cancelled before it finished.";
         entry.details = L"Analyze again to review remaining changes.";
+        entry.technical = L"CloudNav received a cancellation request.";
         break;
     case 5:
         entry.status = L"Sync result unavailable"; entry.files = L"Unknown";
-        entry.details = L"No valid result was found for this scheduled run.";
+        entry.reason = L"No valid result was found for this scheduled run.";
+        entry.details = L"Analyze again to check for remaining changes.";
+        entry.technical = L"The scheduled sync report is missing or unreadable.";
         break;
     default:
         entry.status = run.copy ? L"Last copy failed" : L"Last sync failed"; entry.files = L"Failed";
-        entry.details = L"Open Detailed sync to check both accounts and analyze again.";
+        entry.reason = L"CloudNav could not finish this operation.";
+        entry.details = L"Analyze again to check what still needs syncing.";
+        if (run.cause == Cause::Interrupted || run.cause == Cause::ArchiveInterrupted) {
+            entry.status = run.copy ? L"Copy interrupted" : L"Sync interrupted"; entry.files = L"Interrupted";
+            entry.reason = run.cause == Cause::ArchiveInterrupted ? L"The archive check was interrupted." :
+                L"The sync engine was interrupted.";
+            if (run.scheduled) {
+                entry.details = L"Retry the sync to check for remaining changes.";
+                entry.remedy = Remedy::Retry;
+            }
+        } else if (run.cause == Cause::Google || run.cause == Cause::OneDrive) {
+            const std::wstring name = run.cause == Cause::Google ? L"Google Drive" : L"OneDrive";
+            entry.status = name + L" needs attention";
+            entry.reason = name + L" authorization expired.";
+            entry.details = L"Reconnect your account, then retry the sync.";
+            entry.remedy = run.cause == Cause::Google ? Remedy::Google : Remedy::OneDrive;
+        } else if (run.cause == Cause::Network || run.cause == Cause::Quota) {
+            const bool quota = run.cause == Cause::Quota;
+            entry.reason = quota ? L"The provider temporarily limited sync requests." : L"The cloud connection timed out.";
+            entry.details = quota ? L"Wait a few minutes, then retry." : L"Check your internet connection, then retry.";
+            if (run.scheduled) entry.remedy = Remedy::Retry;
+        }
     }
     return entry;
 }
 } // namespace
 
-DashboardActivity ReadActivity(bool demoMode) noexcept {
+DashboardActivity ReadActivity(bool demoMode, int fixture) noexcept {
     DashboardActivity dashboard;
     try {
         if (demoMode) {
             dashboard.oneDriveReady = dashboard.googleReady = true;
             dashboard.nextRun = L"Next sync at 15:00";
             dashboard.frequency = L"Every hour";
+            if (fixture) {
+                const auto time=[](WORD h,WORD m,WORD s) {
+                    SYSTEMTIME local{2026,12,0,21,h,m,s}, utc{};
+                    FILETIME ft{};
+                    TzSpecificLocalTimeToSystemTime(nullptr,&local,&utc);
+                    SystemTimeToFileTime(&utc,&ft);
+                    return Ticks(ft);
+                };
+                dashboard.nextRun=L"Next sync at 17:00";
+                Run last;
+                last.scheduled=true;
+                dashboard.running=fixture==1;
+                if (dashboard.running) {
+                    dashboard.started=time(16,1,55);
+                    dashboard.updated=time(16,10,0);
+                    dashboard.stage=1; dashboard.eta=840;
+                    dashboard.done=328; dashboard.total=820; dashboard.percent=40;
+                    last.completed=time(16,1,29);
+                    activity::Diagnose(last,"Archive check: rclone reported an error (code 4294967295).");
+                } else {
+                    last.completed=time(15,58,24);
+                    activity::Diagnose(last,"Google Drive: invalid_grant");
+                }
+                dashboard.entries={Describe(last)};
+                return dashboard;
+            }
             dashboard.entries = {
                 {true, L"Scheduled sync", L"Last sync successful", L"14:00", L"Today at 14:00", L"12 files", L"24 MB", L"12 files  ·  24 MB"},
                 {true, L"Scheduled sync", L"Last sync successful", L"13:00", L"Today at 13:00", L"No changes", L"—", L"No changes"},
@@ -270,11 +412,14 @@ DashboardActivity ReadActivity(bool demoMode) noexcept {
         dashboard.googleReady = AuthReady(config, "cloudnav-gdrive", false);
         const auto account = AccountId(config);
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        const auto task = Schedule(dashboard);
+        std::uint64_t limit = 0;
+        const auto task = Schedule(dashboard, limit);
         if (SUCCEEDED(initialized)) CoUninitialize();
+        ReadProgress(root, dashboard, limit);
         auto report = ScheduledReport(root);
         report.account = account;
         auto history = UpdateLog(root, report);
+        if (dashboard.running) activity::EstimateFinish(dashboard,history,account);
         if (task.completed && std::none_of(history.begin(), history.end(), [&](const Run& item) {
                 return item.scheduled && item.completed >= task.completed;
             })) {
@@ -288,7 +433,7 @@ DashboardActivity ReadActivity(bool demoMode) noexcept {
 }
 
 void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnalysis& analysis,
-                    const std::vector<SyncRow>& plan) noexcept {
+                    const std::vector<SyncRow>& plan, const std::string& message, unsigned verifySeconds) noexcept {
     try {
         const auto root = MigrationDirectory();
         if (root.empty()) return;
@@ -298,15 +443,19 @@ void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnaly
         run.completed = Ticks(now);
         if (scheduled) {
             const Run report = ScheduledReport(root);
-            if (report.result == exitCode && run.completed - report.completed < 5ULL * 10000000)
+            if (report.result == exitCode && run.completed - report.completed < 5ULL * 10000000) {
                 run.completed = report.completed;
-        }
+                run.cause = report.cause;
+                run.engineCode = report.engineCode;
+            }
+        } else if (exitCode) activity::Diagnose(run, message);
         run.scheduled = scheduled;
         run.copy = !scheduled && mode != SyncMode::Bidirectional;
         run.result = exitCode;
         run.account = analysis.binding.empty() ? AccountId(ReadConfig(root)) : analysis.binding;
         if (exitCode == 0 && analysis.complete) {
             run.measured = true;
+            run.verifySeconds = verifySeconds;
             run.files = std::count_if(plan.begin(), plan.end(), [](const SyncRow& row) { return SyncChangesFiles(row.action); });
             run.bytes = SyncPlannedBytes(analysis, plan);
         }

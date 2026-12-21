@@ -21,6 +21,23 @@ inline void TestActivity() {
     Run failure;
     failure.completed = 200;
     assert(Remember(history, failure));
+    auto interrupted = failure;
+    Diagnose(interrupted, "rclone reported an error (code 4294967295). Log: private");
+    assert(interrupted.cause == Cause::Interrupted && interrupted.engineCode == 4294967295);
+    assert(Remember(history, interrupted) && !Remember(history, failure));
+    assert(history.size() == 2 && history.front().cause == Cause::Interrupted);
+    Run unknown, expired, safety;
+    Diagnose(unknown, "rclone reported an error (code 1). Log: Google Drive");
+    Diagnose(expired, "Google Drive: invalid_grant");
+    Diagnose(safety, "Removal limit exceeded. Review the plan in CloudNav.");
+    assert(unknown.cause == Cause::Unknown && expired.cause == Cause::Google && safety.cause == Cause::RemovalLimit);
+    cloudnav::DashboardActivity live;
+    live.stage=2; live.eta=60; live.stepEta=true;
+    worker.account="pair"; worker.verifySeconds=45;
+    EstimateFinish(live,{worker,worker},"other");
+    assert(live.stepEta && live.eta==60);
+    EstimateFinish(live,{worker,worker},"pair");
+    assert(!live.stepEta && live.eta==105);
     for (unsigned i = 1; i < 100; ++i) {
         report.completed = i;
         Remember(history, report);

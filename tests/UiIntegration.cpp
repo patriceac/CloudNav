@@ -303,13 +303,33 @@ void RunScreens(const std::wstring& executable) {
         {L"summary", L"12,480 changes", L"02a-Sync-summary.png"},
         {L"files", L"Itinerary.pdf", L"02b-Sync-files.png"},
         {L"folders", L"1 pending change", L"03-Personal-folders.png"},
-        {L"settings", L"Cloud clients", L"04-Settings.png"}
+        {L"settings", L"Cloud clients", L"04-Settings.png"},
+        {L"error", L"Google Drive authorization expired.", L"07-Dashboard-actionable-error.png"},
+        {L"live", L"328 of 820 archive entries checked", L"08-Synchronization-ETA.png"}
     };
     for (const auto& screen : screens) {
         App app(executable, (std::wstring(L"--demo-screen ") + screen.name).c_str());
         Expect(app.main, screen.anchor);
         CheckBounds(app.main);
         Capture(app.main, screen.png);
+        if (std::wstring(screen.name)==L"live") {
+            Require(Shows(app.main,L"ETA 16:24") && !Button(app.main,L"Analyze"),"active sync did not open directly");
+            Press(app.main,L"Dashboard");
+            Expect(app.main,L"A new sync started at 16:01:55.");
+            Require(!Button(app.main,L"Sync now"),"running sync offers a duplicate");
+            Capture(app.main,L"09-Dashboard-ETA.png");
+            Press(app.main,L"View progress");
+            Expect(app.main,L"About 14 min left");
+            Press(app.main,L"Dashboard");
+            Press(app.main,L"Synchronization");
+            Expect(app.main,L"Scheduled sync in progress");
+        }
+        if (std::wstring(screen.name)==L"error") {
+            Press(app.main,L"Technical details");
+            Expect(app.main,L"CloudNav exit code");
+            Press(app.main,L"Reconnect Google Drive");
+            Expect(app.main,L"Google Drive account connected.");
+        }
         if (std::wstring(screen.name) == L"summary") {
             Press(app.main, L"To Google Drive");
             Press(app.main, L"Travel");
@@ -685,7 +705,7 @@ int wmain(int argc, wchar_t** argv) {
         else throw std::runtime_error("unknown scenario");
     } catch (const std::exception& exception) { error = exception.what(); }
     Gdiplus::GdiplusShutdown(token);
-    const std::string json = error.empty() && screens ? "{\"passed\":true,\"screens\":6}" :
+    const std::string json = error.empty() && screens ? "{\"passed\":true,\"screens\":9}" :
         error.empty() && oneDrive ? "{\"passed\":true,\"startupDisabled\":true,\"uninstallSimulated\":true}" :
         error.empty() && hostGoogleReconnect ? "{\"passed\":true,\"host\":true,\"googleReconnect\":true,\"analysis\":true,\"copyStarted\":false}" : error.empty() && auth ? "{\"passed\":true,\"dialogFreeSetup\":true,\"singleAttemptGuard\":true,\"focusRestored\":true,\"cancelSetup\":true,\"simulated\":true}" : error.empty()
         ? (clients ? "{\"passed\":true,\"clientControls\":true,\"cancelPreservesState\":true,\"folderGuards\":true,\"downloadFailure\":true,\"simulated\":true}" : migrationReport ? "{\"passed\":true,\"summary\":true,\"filters\":true,\"partialResults\":true,\"staleReportCleared\":true,\"bounds\":true}" : "{\"passed\":true,\"visibility\":true,\"providerLabels\":true,\"unverifiedCopyDefault\":true,\"backupCopyGuard\":true,\"fullPaths\":true,\"selectedFoldersOnly\":true,\"safeConfirmation\":true,\"cancelPreservesPaths\":true,\"bounds\":true}")

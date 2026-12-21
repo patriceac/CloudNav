@@ -1,7 +1,9 @@
 // Dashboard and Settings share the detected PC state owned by CloudNav.cpp.
 using namespace cloudnav::view;
+using cloudnav::Remedy;
+#include "live_view.h"
 
-void Navigate(Tab target, bool quick = false, const CloudFolderHandoff* handoff = nullptr) {
+void Navigate(Tab target, Remedy action = Remedy::None, const CloudFolderHandoff* handoff = nullptr) {
     if (g_page && !g_page->leave()) return;
     if ((g_clientDownloading || g_clientProcess) && target != g_tab) return;
     if (!handoff) g_handoff.reset();
@@ -13,13 +15,13 @@ void Navigate(Tab target, bool quick = false, const CloudFolderHandoff* handoff 
         if (!g_stateBusy) RefreshState();
         return;
     }
-    if (target != g_tab || quick || handoff) {
+    if (target != g_tab || action != Remedy::None || handoff) {
         clearActions();
         g_page.reset();
         g_tab = target;
-        if (target == Tab::Sync) {
+        if (target == Tab::Sync && !g_activity.running) {
             g_page = cloudnav::CreateSyncPage(g_window, g_instance, g_demoMode, g_demoMigrationResult,
-                                             quick, quick ? 0 : g_syncPreview);
+                                             action, action == Remedy::None ? g_syncPreview : 0);
         } else if (target == Tab::Folders) {
             cloudnav::FolderProviders providers;
             providers.oneDriveLabel = g_state.oneDrive.label;
@@ -38,14 +40,61 @@ void Navigate(Tab target, bool quick = false, const CloudFolderHandoff* handoff 
     }
     g_handoff.reset();
     g_history = false;
+    g_expanded = -2;
+    g_technical = false;
     SetFocus(g_window);
     redraw(g_window);
+}
+
+void ShowActivity(cloudnav::DashboardActivity updated, bool first) {
+    const bool finished = g_activity.running && !updated.running;
+    g_activity = std::move(updated);
+    if (!g_demoMode) SetTimer(g_window,kActivityTimer,g_activity.running?1500:5000,nullptr);
+    if (first && g_activity.running && g_tab==Tab::Dashboard && !g_pendingTab && !g_history)
+        Navigate(Tab::Sync);
+    else if (g_tab==Tab::Sync && g_activity.running && g_page && g_page->leave()) {
+        clearActions();
+        g_page.reset();
+    } else if (finished && g_tab==Tab::Sync && !g_page) Navigate(Tab::Dashboard);
+    if (finished) { g_expanded = -2; g_technical = false; }
 }
 
 void ActivityRows(Canvas& c, int top, int count) {
     const auto& entries = g_activity.entries;
     const int first = g_history ? g_historyOffset : 0;
     const int limit = (std::min)(count, static_cast<int>(entries.size()) - first);
+    const int selected = g_expanded==-2 && !g_history && limit>0 && !entries.front().success ? 0 : g_expanded;
+    if (selected>=first && selected<first+limit) {
+        const auto& item=entries[selected];
+        const bool interrupted=item.files==L"Interrupted";
+        const bool resumed=selected==0 && g_activity.running && !item.success && g_activity.started;
+        c.rect({360,top,1142,214});
+        if (item.success) c.check(410,top+36,17,false);
+        else if (interrupted) {
+            c.circle(410,top+36,18,Clear,Amber,2);
+            for (int x : {406,414}) c.line(x,top+30,x,top+42,Amber,3);
+        } else c.glyph(410,top+36,0xE7BA,35,Amber);
+        c.text(453,top+34,369,item.title,28,700);
+        c.text(835,top+34,238,item.files,26,700,item.success?Ink:Amber);
+        c.text(interrupted || g_history ? 1086 : 1255,top+33,g_history ? 334 : 182,g_history ? item.when : item.time);
+        c.line(1452,top+40,1462,top+31,Ink,3);
+        c.line(1462,top+31,1472,top+40,Ink,3);
+        c.hit({362,top+1,1138,70},L"Collapse "+item.title,[]{g_expanded=-1; g_technical=false;});
+        c.line(380,top+72,1484,top+72);
+        const auto tone=interrupted || g_technical ? Muted : Ink;
+        c.text(400,top+101,1060,g_technical ? item.when : item.reason.empty() ? item.status : item.reason,25,400,tone);
+        c.text(400,top+136,1060,g_technical ? item.technical : resumed ?
+            L"A new sync started at "+LocalClock(g_activity.started,true)+L"." : item.details,25,400,tone);
+        if (!item.technical.empty()) {
+            const std::wstring link=g_technical?L"Hide technical details":L"Technical details";
+            c.text(400,top+178,310,link,25,400,Blue);
+            c.chevron(415+c.measure(link,25),top+180,false,Blue,16);
+            c.hit({392,top+156,300,52},link,[]{g_technical=!g_technical;});
+        } else {
+            c.text(400,top+180,500,item.when,23,400,Muted);
+        }
+        return;
+    }
     c.rect({360,top,1142,70*(std::max)(1,limit)+1});
     if (limit <= 0) c.text(395,top+34,1080,g_stateReady ? L"No sync activity yet." : L"Checking this PC…",25,400,Muted);
     for (int i=0; i<limit; ++i) {
@@ -60,20 +109,19 @@ void ActivityRows(Canvas& c, int top, int count) {
         c.text(1268,cy-1,180,item.time);
         c.chevron(1465,cy);
         c.hit({362,cy-34,1138,68},item.title + L" — " + item.when + L" — " + item.files,
-            [item] {
-                const auto message = item.title + L"\n" + item.when + L"\n\n" + item.status + L"\n" + item.details;
-                MessageBoxW(g_window, message.c_str(), L"CloudNav — activity", MB_OK | (item.success?MB_ICONINFORMATION:MB_ICONWARNING));
-            });
+            [index=first+i] {g_expanded=index; g_technical=false;});
     }
 }
 void ScrollHistory(int rows) {
+    g_expanded=-1;
+    g_technical=false;
     g_historyOffset=std::clamp(g_historyOffset+rows,0,(std::max)(0,static_cast<int>(g_activity.entries.size())-10));
     redraw(g_window);
 }
 void History(Canvas& c) {
     c.title(L"Sync history");
     c.button({1220,100,283,57},g_tab==Tab::Dashboard?L"Dashboard":L"Synchronization",
-        []{g_history=false;},false,true,0xE72B);
+        []{g_history=false; g_expanded=-2; g_technical=false;},false,true,0xE72B);
     g_historyOffset=(std::min)(g_historyOffset,(std::max)(0,static_cast<int>(g_activity.entries.size())-10));
     ActivityRows(c,187,10);
     const int total=static_cast<int>(g_activity.entries.size());
@@ -89,20 +137,39 @@ void Dashboard(Canvas& c) {
     const auto& a=g_activity;
     const bool ready=g_stateReady && !ClientBusy();
     const bool connected=a.oneDriveReady && a.googleReady;
+    const auto action=a.running || a.entries.empty() ? Remedy::None : a.entries.front().remedy;
+    const bool signIn=action==Remedy::OneDrive || action==Remedy::Google;
     c.title(L"Dashboard");
-    c.button({1057,101,216,57},L"Detailed sync",[]{ Navigate(Tab::Sync); },false,ready);
-    c.button({1288,101,215,57},L"Sync now",[]{ Navigate(Tab::Sync,true); },true,ready && connected && !a.running,0xE895);
+    if (a.running) {
+        c.rect({1247,101,256,57},ready?Blue:Muted,Clear,7);
+        c.text(1271,127,180,L"View progress",27,400,White,Center);
+        c.chevron(1470,129,false,White,18);
+        if (ready) c.hit({1247,101,256,57},L"View progress",[]{Navigate(Tab::Sync);});
+        c.hit({382,200,1097,114},L"Sync in progress",[]{Navigate(Tab::Sync);});
+    } else if (signIn || (connected && action!=Remedy::None)) {
+        const std::wstring label=action==Remedy::Google ? L"Reconnect Google Drive" :
+            action==Remedy::OneDrive ? L"Reconnect OneDrive" : action==Remedy::Retry ? L"Retry sync" : L"Analyze changes";
+        const int width=c.measure(label)+42;
+        c.button({1503-width,101,width,57},label,[action]{Navigate(Tab::Sync,action);},true,ready);
+    } else {
+        c.button({1057,101,216,57},L"Detailed sync",[]{ Navigate(Tab::Sync); },false,ready);
+        c.button({1288,101,215,57},L"Sync now",[]{ Navigate(Tab::Sync,Remedy::Retry); },true,ready && connected,0xE895);
+    }
     c.rect({359,187,1143,471});
     std::wstring title, detail;
     if (!g_stateReady || a.running) {
-        c.glyph(422,246,0xE895,49,Blue);
+        c.glyph(422,248,0xE895,56,Blue);
         title = a.running ? L"Sync in progress" : L"Checking this PC…";
-        detail = a.running ? L"Scheduled two-way sync" : L"Reading accounts and sync history";
+        detail = a.running ? StageName(a.stage) : L"Reading accounts and sync history";
+        if (a.running) {
+            if (a.started) detail+=L"  ·  Started at "+LocalClock(a.started,true);
+            DrawEta(c,a);
+        }
         if (!g_stateReady && g_statusIsError) {
             title = L"Unable to check this PC";
             detail = g_status;
         }
-    } else if (!connected || a.entries.empty()) {
+    } else if ((!connected && !signIn) || a.entries.empty()) {
         c.glyph(422,246,0xE946,52,Blue);
         title = !connected ? L"Connect your accounts" : L"Ready to sync";
         detail = !connected ? L"Open Detailed sync to connect OneDrive and Google Drive." :
@@ -112,11 +179,12 @@ void Dashboard(Canvas& c) {
         if (last.success) c.check(422,246);
         else c.glyph(422,246,0xE7BA,51,RGB(182,87,0));
         title=last.status;
-        detail=last.when+L"  ·  "+(last.success ? last.files+(last.size==L"—"?L"":L" synced  ·  "+last.size) : last.details);
+        detail=signIn ? L"Sign in again to resume syncing." : last.success ?
+            last.when+L"  ·  "+last.files+(last.size==L"—"?L"":L" synced  ·  "+last.size) : last.details;
         c.hit({382,200,1097,114},title+L" — "+last.when,[]{openHistory(g_window);});
     }
-    c.text(472,238,1008,title,40,700);
-    c.text(475,282,1000,detail,c.measure(detail)>996?23:26,400,Muted);
+    c.text(472,238,1008,title,signIn?39:40,700);
+    c.text(474,281,a.running?630:1000,detail,c.measure(detail)>(a.running?630:996)?23:a.running?25:26,400,Muted);
     c.logo({497,340,181,118},true);
     c.logo({1197,326,146,132},false);
     c.text(445,488,284,L"OneDrive",33,700,Ink,Center);
@@ -124,9 +192,10 @@ void Dashboard(Canvas& c) {
     for (int i=0; i<2; ++i) {
         const bool present=i?a.googleReady:a.oneDriveReady;
         const int cx=i?1270:587;
-        const std::wstring status=!g_stateReady?L"Checking…":present?L"Connected":L"Not connected";
+        const bool expired=action==(i?Remedy::Google:Remedy::OneDrive);
+        const std::wstring status=!g_stateReady?L"Checking…":expired?L"Sign-in required":present?L"Connected":L"Not connected";
         const int start=cx-(c.measure(status)+26)/2;
-        c.circle(start+7,529,7,present?Green:RGB(148,157,170));
+        c.circle(start+7,529,7,expired?Amber:present?Green:RGB(148,157,170));
         c.text(start+25,528,233,status,26,400,Muted);
     }
     for (const int left : {713,1001})

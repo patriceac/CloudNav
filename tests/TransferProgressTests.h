@@ -1,8 +1,19 @@
 #pragma once
 #include "../src/transfer_progress.h"
+#include "../src/sync_progress.h"
 
 inline void TestTransferProgress() {
     using namespace cloudnav;
+    ArchiveProgress archive;
+    archive.total = 100;
+    for (int i = 1; i <= 4; ++i) archive.Complete(i * 5.);
+    assert(archive.Eta(20) < 0);
+    for (int i = 5; i <= 40; ++i) archive.Complete(i * 5.);
+    assert(archive.Eta(200) == 300 && archive.Eta(230) < 0);
+    archive.Complete(231);
+    assert(archive.Eta(231) < 0); // A stall invalidates the old rate.
+    archive.total = archive.done;
+    assert(archive.Eta(232) < 0);
     using J = nlohmann::json;
     const auto copied = [](const std::string& path) {
         return J{{"level", "info"}, {"object", path}, {"msg", "Copied (new)"}}.dump();
