@@ -279,6 +279,15 @@ inline void RunSyncLogicTests() {
     assert(!LoadSharedSyncState(pending, newerPending, "account-pair", loaded, 2800) && !loaded.recoveryExpired);
     assert(!LoadSharedSyncState(pending, newerPending, "account-pair", loaded, 3800) && loaded.recoveryExpired);
     assert(loaded.archiveGenerations == std::vector<std::string>({"interrupted", "retry"}));
+    const ArchiveIndex archived(R"([{"Path":"a/b.txt","IsDir":false}])");
+    assert(archived.Contains("a/b.txt",false) && !archived.Contains("b.txt",false));
+    for (const char* bad : {R"([{"Path":"a","IsDir":false},{"Path":"A","IsDir":false}])",
+                            R"([{"Path":"../a","IsDir":false}])", R"([{"Path":"a","IsDir":false,"ID":"target\tshortcut"}])",
+                            "[] ERROR: incomplete search", "["}) {
+        bool rejected=false;
+        try { (void)ArchiveIndex(bad); } catch (const std::exception&) { rejected=true; }
+        assert(rejected);
+    }
     const auto invalidArchive = SharedSyncState(state, "retry", true, 1000, {}, "copy", {"../outside"});
     assert(!LoadSharedSyncState(invalidArchive, invalidArchive, "account-pair", loaded, 2800) && !loaded.recoveryExpired);
     assert(!LoadSharedSyncState(pending, pending, "another-root", loaded, 2800) && !loaded.recoveryExpired);

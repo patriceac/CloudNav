@@ -24,6 +24,33 @@ inline bool SyncRecoveryExpired(std::uint64_t since, std::uint64_t now = SyncClo
     return since != 0 && now >= since && now - since >= 30 * 60;
 }
 
+// Archive evidence must be a unique, literal path in the requested generation.
+// Refuse aliases, shortcuts and malformed or partial inventories before planning removals.
+struct ArchiveIndex {
+    std::map<std::wstring, std::pair<std::string,bool>> entries;
+
+    explicit ArchiveIndex(const std::string& listing) {
+        const auto rows = SyncJson::parse(listing);
+        if (!rows.is_array()) throw std::runtime_error("Invalid archive inventory");
+        for (const auto& row : rows) {
+            const auto path = row.at("Path").get<std::string>();
+            const auto key = SyncPathKey(path);
+            if (!SafeSyncPath(path) || key.empty() || row.value("ID", std::string()).find('\t') != std::string::npos ||
+                row.value("MimeType", std::string()) == "application/vnd.google-apps.shortcut.dangling" ||
+                !entries.emplace(key, std::make_pair(path, row.at("IsDir").get<bool>())).second)
+                throw std::runtime_error("Ambiguous recovery archive");
+        }
+    }
+
+    bool Contains(const std::string& path, bool directory) const {
+        const auto it = entries.find(SyncPathKey(path));
+        if (it == entries.end()) return false;
+        if (it->second.first != path || it->second.second != directory)
+            throw std::runtime_error("Unexpected archive path or type");
+        return true;
+    }
+};
+
 inline SyncJson SaveSyncMoves(const std::vector<SyncMove>& moves) {
     auto result = SyncJson::array();
     for (const auto& move : moves) result.push_back({{"from", move.from}, {"to", move.to}, {"onGoogle", move.onGoogle},

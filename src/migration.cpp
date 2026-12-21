@@ -137,6 +137,9 @@ struct DialogContext {
     std::unique_ptr<LiveSync> live;
     std::atomic<unsigned> statisticsUpdates = 0;
     std::atomic<unsigned> inventoryReads = 0;
+    bool fullInventory = false;
+    size_t archiveCandidates = 0, archiveListings = 0;
+    ULONGLONG archiveMs = 0;
     std::atomic<unsigned> processStarts = 0;
     std::atomic<unsigned> listingProgressUpdates = 0;
     std::atomic<unsigned> inventoryProgressUpdates = 0;
@@ -818,7 +821,7 @@ bool ReadCurrentSync(DialogContext& context, SyncAnalysis& analysis, std::wstrin
         const auto log = context.logPath + (oneDrive ? L".onedrive" : L".google");
         const auto cache = context.configPath + L".inventory-" + Utf8ToWide(analysis.binding) + (oneDrive ? L".onedrive.json" : L".google.json");
         // Independent verification after writes must observe a fresh full listing.
-        if (!RunProcess(context, SyncInventoryArguments(config, remote, log, cache, stage == MigrationStage::Verifying),
+        if (!RunProcess(context, SyncInventoryArguments(config, remote, log, cache, context.fullInventory || stage == MigrationStage::Verifying),
             stage, accountError, nullptr, nullptr, &output, false, nullptr, cache)) {
             if (!accountError.empty()) accountError += L"\nListing log: " + log;
             context.listingFailed = true;
@@ -866,7 +869,7 @@ bool ReadCurrentSync(DialogContext& context, SyncAnalysis& analysis, std::wstrin
     if (withHistory) {
         ApplySharedHistory(context, analysis, history);
         analysis.complete = !context.cancelRequested;
-        if (!RecoverArchivedOverwrites(context, analysis, error)) return false;
+        if (!RecoverArchivedOverwrites(context, analysis, error)) { analysis.complete = false; return false; }
     }
     analysis.complete = !context.cancelRequested;
     return analysis.complete;
@@ -884,7 +887,7 @@ void LoadCurrentBaseline(DialogContext& context, SyncAnalysis& analysis) {
 
 bool SharedHistoryCommand(DialogContext& context, const std::vector<std::wstring>& command,
     std::wstring& error, std::string* output = nullptr, DWORD* code = nullptr, const std::wstring& config = {}) {
-    if (command[0] != L"lsjson") PostHistoryProgress(context, command[0] == L"cat" || command[1] == L"cloudnav-history" ? L"Reading shared sync history…" :
+    PostHistoryProgress(context, command[0] == L"cat" || command[1] == L"cloudnav-history" ? L"Reading shared sync history…" :
         command[0] == L"copyto" ? L"Saving shared sync history…" :
         command[1] == L"cloudnav-lock" ? L"Acquiring sync lock…" :
         command[1] == L"cloudnav-unlock" ? L"Releasing sync lock…" : L"Checking account identity…");
@@ -977,37 +980,64 @@ bool RefreshSharedHistory(DialogContext& context, SyncAnalysis& analysis, std::w
 }
 
 bool RecoverArchivedOverwrites(DialogContext& context, SyncAnalysis& analysis, std::wstring& error) {
-    if (!analysis.recoveryExpired && analysis.pendingMoves.empty()) return true;
-    const auto plan = analysis.Plan(SyncMode::Bidirectional);
-    const auto candidate = [](const SyncRow& row) {
-        return row.action == SyncAction::DeleteGoogle || row.action == SyncAction::DeleteOneDrive;
-    };
-    if (context.live && !analysis.archiveGenerations.empty()) {
-        context.live->archives.total = std::count_if(plan.begin(), plan.end(), candidate);
-        if (context.live->archives.total) ChangeStage(context, LiveSync::Archives);
+    if ((!analysis.recoveryExpired && analysis.pendingMoves.empty()) || analysis.archiveGenerations.empty()) return true;
+    const auto started = GetTickCount64();
+    std::set<std::string> candidates[2]; // Look on the missing side, never on the surviving side.
+    for (const auto& row : analysis.Plan(SyncMode::Bidirectional)) {
+        if (row.action == SyncAction::DeleteGoogle) candidates[0].insert(row.path);
+        if (row.action == SyncAction::DeleteOneDrive) candidates[1].insert(row.path);
     }
-    for (const auto& row : plan) {
-        if (!candidate(row)) continue;
-        const bool destinationOneDrive = row.action == SyncAction::DeleteGoogle;
-        const auto& remote = destinationOneDrive ? context.oneDrivePath : context.googlePath;
-        for (const auto& generation : analysis.archiveGenerations) {
-            std::string output; DWORD code = 0;
-            const auto path = remote + L".CloudNav-history/" + Utf8ToWide(generation) + L"/" + Utf8ToWide(row.path);
-            if (!SharedHistoryCommand(context, {L"lsjson", path, L"--stat"}, error, &output, &code)) {
-                if (code != 3 && code != 4) { error = L"Archive check: " + error; return false; }
-                error.clear(); continue;
+    context.archiveCandidates = candidates[0].size() + candidates[1].size();
+    if (!context.archiveCandidates) return true;
+    if (context.live) {
+        context.live->archives.total = analysis.archiveGenerations.size() * (!candidates[0].empty() + !candidates[1].empty());
+        ChangeStage(context, LiveSync::Archives);
+    }
+    auto recovered = analysis.recoveryCopies;
+    for (int i=0; i<2; ++i) {
+        auto& pending = candidates[i];
+        if (pending.empty()) continue;
+        const auto& remote = i==0 ? context.oneDrivePath : context.googlePath;
+        const auto list = [&](const std::string& folder) {
+            // Check the root and generation names first. A failed subtree listing
+            // (including a vanished child) must never be treated as an empty archive.
+            std::vector<std::wstring> args{L"lsjson",remote+Utf8ToWide(folder),L"--config",context.configPath,
+                L"--disable",L"ListR",L"--no-modtime",L"--drive-skip-gdocs",L"--log-level",L"ERROR",
+                L"--retries",L"1",L"--low-level-retries",L"2",L"--contimeout",L"15s",L"--timeout",L"30s"};
+            if (folder.empty()) args.insert(args.end(), {L"--max-depth",L"2",L"--ignore-case",
+                L"--include",L"/.CloudNav-history",L"--include",L"/.CloudNav-history/**"});
+            else args.push_back(L"--recursive");
+            std::string output;
+            ++context.archiveListings;
+            // Keep stderr in the captured stream. Even a zero-exit incomplete-search
+            // warning makes the JSON invalid, so recovery stops without changing files.
+            if (!RunProcess(context,args,MigrationStage::History,error,nullptr,nullptr,&output))
+                throw std::runtime_error("Archive listing failed");
+            return ArchiveIndex(output);
+        };
+        try {
+            const auto root = list("");
+            if (!root.Contains(".CloudNav-history",true)) throw std::runtime_error("Missing history directory");
+            for (const auto& generation : analysis.archiveGenerations) {
+                if (context.cancelRequested) return false;
+                const auto folder = ".CloudNav-history/" + generation;
+                if (!pending.empty() && root.Contains(folder,true)) {
+                    const auto archive = list(folder);
+                    for (auto it=pending.begin(); it!=pending.end();) {
+                        if (!archive.Contains(*it,false)) { ++it; continue; }
+                        recovered.emplace(i==0,*it);
+                        it=pending.erase(it);
+                    }
+                }
+                if (context.live) { context.live->archives.Complete(ProgressTime()); PublishProgress(context); }
             }
-            if (SyncJson::parse(output).at("IsDir").get<bool>()) {
-                error = L"A recovery archive path is a directory. No files changed."; return false;
-            }
-            analysis.recoveryCopies.emplace(destinationOneDrive, row.path);
-            break;
-        }
-        if (context.live && context.live->archives.total) {
-            context.live->archives.Complete(ProgressTime());
-            PublishProgress(context);
+        } catch (const std::exception&) {
+            error = L"Archive check: " + (error.empty() ? std::wstring(L"Missing, incomplete or ambiguous archive. No files changed.") : error);
+            return false;
         }
     }
+    analysis.recoveryCopies = std::move(recovered);
+    context.archiveMs = GetTickCount64() - started;
     return true;
 }
 
@@ -1557,6 +1587,7 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
         for (int i = 2; i < count; ++i) {
             const std::wstring option = arguments[i];
             if (option == L"--preview") preview = true;
+            else if (option == L"--full-inventory") context.fullInventory = true;
             else if (option == L"--publish-history") publish = true;
             else if ((option == L"--result" || option == L"--config" || option == L"--check-access" ||
                 option == L"--max-delete-percent") && i + 1 < count) {
@@ -1572,6 +1603,7 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
             } else throw std::runtime_error("Unknown or incomplete scheduled sync option");
         }
         if (preview && publish) throw std::runtime_error("Preview cannot publish history");
+        if (context.fullInventory && !preview) throw std::runtime_error("Full inventory requires --preview");
         if (!locked) { error = L"Another CloudNav operation is running. This scheduled run was skipped."; result = 2; }
         else {
             EnsureParentDirectory(context.logPath);
@@ -1587,6 +1619,12 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
         {"activityEligible", activityEligible},
         {"preview", preview}, {"publishedHistory", publish && result == 0}, {"elapsedMs", GetTickCount64() - started},
         {"oneDriveFiles", context.sync.oneDrive.size()}, {"googleDriveFiles", context.sync.google.size()},
+        {"fullInventory", context.fullInventory}, {"archiveCandidates", context.archiveCandidates},
+        {"archiveListings", context.archiveListings}, {"archiveMs", context.archiveMs},
+        {"archiveMatches", context.sync.recoveryCopies.size()},
+        {"plannedRemovals", std::count_if(context.plan.begin(),context.plan.end(),[](const auto& r) {
+            return r.action==SyncAction::DeleteOneDrive || r.action==SyncAction::DeleteGoogle;
+        })},
         {"message", WideToUtf8(error)}};
     if (!WriteEvidence(resultPath, report.dump(2))) result = 1;
     if (activityEligible) RecordActivity(true, context.mode, result, context.sync, context.plan, {},
@@ -2057,6 +2095,33 @@ int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath
                         if (entry.is_regular_file() && entry.path().filename() == name) archived |= read(entry.path()) == "unchanged survivor";
                     passed = passed && archived && RunUnattendedSync(context, false, false, L"", 10, error) == 0;
                 }
+            }
+            if (passed) {
+                step = "batchedArchiveRecovery";
+                SyncAnalysis batch;
+                batch.complete = batch.recoveryExpired = true;
+                batch.archiveGenerations = {"batch-first", "batch-absent", "batch-last"};
+                const std::string first = "été [1]/# déjà vu.txt", last = "other/sub/été + 2.txt";
+                const SyncFile survivor{4, "2026-09-09T10:00:00Z"};
+                batch.google[first] = batch.google[last] = survivor;
+                for (int i = 0; i < 1000; ++i) batch.google["missing/" + std::to_string(i)] = survivor;
+                batch.previousOneDrive = batch.previousGoogle = batch.google;
+                const auto archive = [&](const std::string& path, bool oneDrive = true) {
+                    auto file = (oneDrive ? context.oneDrivePath : context.googlePath) + L".CloudNav-history\\" + Utf8ToWide(path);
+                    std::replace(file.begin(), file.end(), L'/', L'\\');
+                    return WriteEvidence(file, "archive");
+                };
+                const auto starts = context.processStarts.load();
+                passed = archive("batch-first/" + first) && archive("batch-last/" + first + "/child.txt") &&
+                    archive("batch-last/" + last) && archive("batch-first/other/0") &&
+                    archive("batch-first/missing/1", false) &&
+                    RecoverArchivedOverwrites(context, batch, error) && context.processStarts <= starts + 3 &&
+                    batch.recoveryCopies == decltype(batch.recoveryCopies){{true, first}, {true, last}};
+                // Without the first match, the same path is a directory and must block recovery.
+                batch.recoveryCopies.clear();
+                batch.archiveGenerations = {"batch-last"};
+                std::wstring directoryError;
+                passed = passed && !RecoverArchivedOverwrites(context, batch, directoryError) && !directoryError.empty();
             }
             if (passed) {
                 step = "automaticArchivedOverwriteRecovery";

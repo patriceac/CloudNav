@@ -2,7 +2,7 @@
   <img src="assets/CloudNav-icon.png" width="132" alt="CloudNav icon">
 </p>
 
-# CloudNav 2.0.1
+# CloudNav 2.0.2
 
 CloudNav is a portable Windows 11 application for syncing OneDrive and Google Drive, managing personal folders and choosing what appears in File Explorer.
 
@@ -78,13 +78,15 @@ Bidirectional completion requires another comparison and saves the new baseline 
 
 Confirmed moves save their old path, new path, provider and expected file versions before transfer. CloudNav verifies the bytes at both new paths, saves that verification stage, rechecks the old copy, and deletes the old path without archiving it. These verified move removals are separate from the ordinary deletion limit. An interrupted run resumes the recorded move automatically under the cloud sync lock, including interrupted mirrored-history uploads and final history commits. A changed old copy or destination prevents deletion. Pending move journals require CloudNav 1.4.22 or later; older versions reject them. Ordinary deletions and overwritten versions retain their existing archive behavior.
 
-Matching pending flags expire after 30 minutes and allow an automatic retry using the validated historical snapshots. An unchanged survivor of a missing historical path is archived instead of recreating the deleted path. Edited or recreated survivors are copied to both accounts, and equal-date conflicts keep both versions. Incomplete or corrupt history cannot authorize removals. Older flags use the originating PC's local timestamp. Reanalyze after any real transfer attempt.
+Matching pending flags expire after 30 minutes and allow an automatic retry using the validated historical snapshots. CloudNav lists the recovery folders on the side where a file is missing and checks each relevant archive once. If an earlier copy was put aside before an interrupted overwrite, CloudNav retries the replacement. Otherwise an unchanged survivor of a missing historical path is archived. Edited or recreated survivors are copied to both accounts, and equal-date conflicts keep both versions. Incomplete or corrupt history cannot authorize removals. Older flags use the originating PC's local timestamp. Reanalyze after any real transfer attempt.
 
 An exclusive OneDrive metadata-folder lock prevents overlapping CloudNav operations across PCs. Locks do not expire while a writer may still be active. The originating PC can recover its own interrupted run using its local lock journal; an unknown lock on another PC requires recovery there. Child transfer processes stop if CloudNav exits. External sync tools do not participate in this lock.
 
 `CloudNav.exe --sync` runs a windowless two-way sync using the current user's saved CloudNav accounts. It requires valid history, retries matching interrupted runs after 30 minutes, and stops before changing files if paths are ambiguous or removals exceed 10% of either account. Edited survivors are preserved and equal-date conflicts keep both versions automatically. Options: `--preview` analyzes without transferring user files; `--max-delete-percent N` adjusts the guard; `--check-access filename` requires an existing marker on both accounts; `--publish-history` backs up an existing verified baseline without transferring user files. Results are written to `%LOCALAPPDATA%\CloudNav\Migration\scheduled-sync-result.json` (override with `--result path`). Exit codes are 0 for success, 1 for an error, 2 for a skipped overlapping local run, and 3 for a safety condition preventing sync. Authentication problems never open a sign-in window during a scheduled run.
 
 **Sync now** uses the scheduled task's current access marker (`.onedrive-gdrive-sync-access`) and 10% removal limit, with progress and cancellation on the Synchronization page. Invalid history, ambiguous paths or the removal guard stop it before changing files; use **Detailed sync** to inspect the accounts and choose a transfer direction. Starting a full sync does not change the saved detailed-sync direction.
+
+Use `--preview --full-inventory` to recheck both providers from scratch without applying the plan. The result reports the archive lookup count, duration, matches and planned removal count.
 
 `tools/Update-SyncScheduledTask.ps1` updates the existing Windows task to the Release executable while preserving its triggers and user context. It retains network/missed-run settings, prevents overlapping scheduled instances, and backs up the previous task XML. It does not start a sync.
 
