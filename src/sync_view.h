@@ -63,7 +63,7 @@ struct Summary {
     std::array<size_t, static_cast<size_t>(Group::Changes)> counts{};
     std::vector<Group> groups;
     std::vector<size_t> first;
-    size_t changes = 0;
+    size_t changes = 0, deleteOneDrive = 0;
     bool restores = false;
     std::wstring size;
 
@@ -76,6 +76,7 @@ struct Summary {
             const auto group = Classify(rows[i]);
             if (group == Group::All) continue;
             ++counts[static_cast<size_t>(group)];
+            if (rows[i].action == SyncAction::DeleteOneDrive) ++deleteOneDrive;
             restores |= group == Group::Conflicts && rows[i].editDeleteConflict;
             if (SyncChangesFiles(rows[i].action) && ++changes <= 4) first.push_back(i);
         }
@@ -110,7 +111,7 @@ struct Browser {
     struct Branch {
         std::map<std::string, size_t> children;
         std::vector<size_t> files;
-        size_t count = 0;
+        size_t count = 0, checked = 0, onOneDrive = 0;
         std::string name;
         bool expanded = false;
     };
@@ -157,17 +158,78 @@ struct Browser {
             }
             branches[node].files.push_back(i);
         }
+        if (group == Group::Deletions && tree()) {
+            // Fold a shared path down to the first real choice, not a series
+            // of single-folder rows. Selection still addresses exact leaves.
+            if (branches[0].files.empty() && branches[0].children.size() == 1) {
+                auto& root = branches[0].children.begin()->second;
+                auto label = branches[root].name;
+                while (branches[root].files.empty() && branches[root].children.size() == 1) {
+                    root = branches[root].children.begin()->second;
+                    label += " / " + branches[root].name;
+                }
+                branches[root].name = std::move(label);
+                branches[root].expanded = true;
+            }
+            // An empty path segment is impossible in a validated inventory.
+            // Use it as the key for loose files alongside child folders.
+            for (size_t i = 0, n = branches.size(); i < n; ++i) {
+                auto& folder = branches[i];
+                if (folder.children.empty() || folder.files.size() < 2) continue;
+                Branch loose;
+                loose.name = folder.children.count("Other files") ? "Loose files" : "Other files";
+                loose.count = folder.files.size();
+                loose.files.swap(folder.files);
+                folder.children.emplace("", branches.size());
+                branches.push_back(std::move(loose));
+            }
+        }
         visible.clear();
         flatten(0, 0);
     }
 
     void flatten(size_t index, int depth) {
         const auto& node = branches[index];
-        for (const auto& pair : node.children) {
-            visible.push_back({pair.second, depth, true});
-            if (branches[pair.second].expanded) flatten(pair.second, depth + 1);
+        const auto append = [&](size_t child) {
+            visible.push_back({child, depth, true});
+            if (branches[child].expanded) flatten(child, depth + 1);
+        };
+        if (group == Group::Deletions) {
+            std::vector<size_t> folders;
+            for (const auto& pair : node.children) if (!pair.first.empty()) folders.push_back(pair.second);
+            std::stable_sort(folders.begin(), folders.end(), [&](size_t a, size_t b) {
+                return branches[a].count > branches[b].count;
+            });
+            for (auto child : folders) append(child);
+            if (const auto loose = node.children.find(""); loose != node.children.end()) append(loose->second);
+        } else {
+            for (const auto& pair : node.children) append(pair.second);
         }
         for (size_t file : node.files) visible.push_back({file, depth, false});
+    }
+
+    // Recount on a filter or selection change, never during scrolling. In
+    // search mode the root contains only matches, including hidden descendants
+    // in grouped mode but never unrelated rows from the underlying plan.
+    void reviewCounts(const std::vector<SyncRow>& rows, const std::vector<unsigned char>& selected, size_t index = 0) {
+        auto& branch = branches[index];
+        branch.checked = branch.onOneDrive = 0;
+        for (auto file : branch.files) {
+            branch.checked += selected[file] != 0;
+            branch.onOneDrive += rows[file].action == SyncAction::DeleteOneDrive;
+        }
+        for (const auto& child : branch.children) {
+            reviewCounts(rows, selected, child.second);
+            branch.checked += branches[child.second].checked;
+            branch.onOneDrive += branches[child.second].onOneDrive;
+        }
+    }
+
+    void checkFolder(size_t index, bool value, std::vector<unsigned char>& selected) const {
+        if (group != Group::Deletions) return;
+        const auto& folder = branches.at(index);
+        for (auto file : folder.files) selected.at(file) = value;
+        for (const auto& child : folder.children) checkFolder(child.second, value, selected);
     }
 
     void toggle(size_t index) {

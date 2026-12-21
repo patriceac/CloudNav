@@ -10,13 +10,16 @@
 #include "activity.h"
 #include "auth_logic.h"
 #include "sync_state.h"
+#include "sync_view.h"
 
 #pragma comment(lib, "taskschd.lib")
 #pragma comment(lib, "oleaut32.lib")
 
 namespace cloudnav {
 namespace activity {
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Run, completed, files, bytes, result, scheduled, copy, measured, account, cause, engineCode, verifySeconds)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Run, completed, files, bytes, result, scheduled, copy, measured,
+    account, cause, engineCode, verifySeconds, plannedRemovals, removeOneDrive, removeGoogle, oneDriveFiles,
+    googleDriveFiles, maxDeletePercent)
 }
 namespace {
 using activity::Run;
@@ -239,6 +242,19 @@ Run ScheduledReport(const Path& root) {
         run.result = code == 0 && report["success"] == true ? 0 : code == 2 || code == 3 ? static_cast<int>(code) : 1;
         if (run.result && report.contains("message") && report["message"].is_string())
             activity::Diagnose(run, report["message"].get_ref<const std::string&>());
+        if (run.reviewDeletions()) {
+            const auto count = [&](const char* key) -> std::uint64_t {
+                const auto n = report.find(key);
+                return n != report.end() && n->is_number_unsigned() ? n->get<std::uint64_t>() : 0;
+            };
+            run.plannedRemovals = count("plannedRemovals");
+            run.removeOneDrive = count("removeOneDrive");
+            run.removeGoogle = count("removeGoogle");
+            run.oneDriveFiles = count("oneDriveFiles");
+            run.googleDriveFiles = count("googleDriveFiles");
+            if (report.contains("maxDeletePercent") && report["maxDeletePercent"].is_number_unsigned() &&
+                count("maxDeletePercent") <= 100) run.maxDeletePercent = static_cast<unsigned>(count("maxDeletePercent"));
+        }
     }
     return run;
 }
@@ -278,18 +294,62 @@ std::vector<Run> UpdateLog(const Path& root, const Run& run) {
     return entries;
 }
 
+void DescribeDeletions(const Run& run, ActivityEntry& entry) {
+    using sync_view::Files;
+    const auto od = run.removeOneDrive, gd = run.removeGoogle;
+    const bool pending = run.cause == Cause::DeletionPending;
+    const auto percent = [](std::uint64_t count, std::uint64_t total) {
+        wchar_t value[24]{};
+        swprintf_s(value, L"%.1f%%", 100.0 * count / total);
+        return std::wstring(value);
+    };
+    entry.remedy = Remedy::ReviewDeletions;
+    entry.status = L"Sync paused for review";
+    entry.files = L"Needs review";
+    entry.reason = pending ? L"Some deletions still need your approval." : L"The planned removals exceed the safety limit.";
+    entry.details = L"No files were changed.";
+    if (!pending && run.maxDeletePercent <= 100)
+        entry.details = L"The automatic limit is " + std::to_wstring(run.maxDeletePercent) + L"%. No files were changed.";
+    if (od && gd) {
+        entry.summary = L"CloudNav would remove " + Files(od) + L" from OneDrive and " + Files(gd) + L" from Google Drive.";
+        if (od <= run.oneDriveFiles && gd <= run.googleDriveFiles)
+            entry.reason = L"These deletions affect " + percent(od, run.oneDriveFiles) + L" of OneDrive files and " +
+                percent(gd, run.googleDriveFiles) + L" of Google Drive files.";
+    } else if (od || gd) {
+        const auto count = od ? od : gd;
+        const auto total = od ? run.oneDriveFiles : run.googleDriveFiles;
+        entry.summary = Files(count) + (od ? L" would be removed from OneDrive." : L" would be removed from Google Drive.");
+        if (count <= total) entry.reason = percent(count, total) + (od ?
+            L" of OneDrive files are missing from Google Drive." : L" of Google Drive files are missing from OneDrive.");
+    } else {
+        // 2.0.2 recorded a total without identifying which side would lose files.
+        entry.summary = run.plannedRemovals ? Files(run.plannedRemovals) + L" would be removed." :
+            L"Review the proposed deletions before syncing.";
+    }
+    if (pending) {
+        entry.details = run.result == 0 ? L"Approved changes were applied. Unchecked files were kept." :
+            L"Unchecked files are still waiting for review. No files were changed.";
+        if (run.plannedRemovals) entry.summary = sync_view::Number(run.plannedRemovals) +
+            (run.plannedRemovals == 1 ? L" deletion pending review." : L" deletions pending review.");
+    }
+}
+
 ActivityEntry Describe(const Run& run) {
     ActivityEntry entry;
-    entry.success = run.result == 0;
+    entry.success = run.result == 0 && !run.reviewDeletions();
     entry.title = run.scheduled ? L"Scheduled sync" : run.copy ? L"Manual copy" : L"Manual sync";
     const FILETIME time = {static_cast<DWORD>(run.completed), static_cast<DWORD>(run.completed >> 32)};
     SYSTEMTIME utc = {}, local = {};
     if (FileTimeToSystemTime(&time, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
         entry.time = Clock(local);
-        if (!entry.success) entry.time += (local.wSecond < 10 ? L":0" : L":") + std::to_wstring(local.wSecond);
+        if (!entry.success && !run.reviewDeletions()) entry.time += (local.wSecond < 10 ? L":0" : L":") + std::to_wstring(local.wSecond);
         entry.when = When(local, L"Today at ");
     }
     entry.size = L"—";
+    if (run.reviewDeletions()) {
+        DescribeDeletions(run, entry);
+        return entry;
+    }
     if (!entry.success) {
         entry.remedy = Remedy::Analyze;
         entry.technical = L"CloudNav exit code " + std::to_wstring(run.result);
@@ -317,7 +377,6 @@ ActivityEntry Describe(const Run& run) {
     case 3:
         entry.status = L"Sync needs review"; entry.files = L"Needs review";
         entry.reason = run.cause == Cause::Marker ? L"The access marker is missing from an account." :
-            run.cause == Cause::RemovalLimit ? L"The planned removals exceed the safety limit." :
             run.cause == Cause::Ambiguous ? L"Some file paths are ambiguous." :
             run.cause == Cause::History ? L"CloudNav could not verify the shared sync history." :
             L"A safety check stopped this sync.";
@@ -391,6 +450,12 @@ DashboardActivity ReadActivity(bool demoMode, int fixture) noexcept {
                     dashboard.done=328; dashboard.total=820; dashboard.percent=40;
                     last.completed=time(16,1,29);
                     activity::Diagnose(last,"Archive check: rclone reported an error (code 4294967295).");
+                } else if (fixture==4) {
+                    dashboard.nextRun=L"Next sync at 18:00";
+                    last.completed=time(17,0,0);
+                    last.result=3; last.cause=Cause::RemovalLimit;
+                    last.plannedRemovals=last.removeOneDrive=40787;
+                    last.oneDriveFiles=49079; last.maxDeletePercent=10;
                 } else {
                     last.completed=time(15,58,24);
                     activity::Diagnose(last,"Google Drive: invalid_grant");
@@ -433,7 +498,8 @@ DashboardActivity ReadActivity(bool demoMode, int fixture) noexcept {
 }
 
 void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnalysis& analysis,
-                    const std::vector<SyncRow>& plan, const std::string& message, unsigned verifySeconds) noexcept {
+                    const std::vector<SyncRow>& plan, const std::string& message, unsigned verifySeconds,
+                    unsigned maxDeletePercent) noexcept {
     try {
         const auto root = MigrationDirectory();
         if (root.empty()) return;
@@ -443,16 +509,27 @@ void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnaly
         run.completed = Ticks(now);
         if (scheduled) {
             const Run report = ScheduledReport(root);
-            if (report.result == exitCode && run.completed - report.completed < 5ULL * 10000000) {
-                run.completed = report.completed;
-                run.cause = report.cause;
-                run.engineCode = report.engineCode;
-            }
+            if (report.result == exitCode && run.completed - report.completed < 5ULL * 10000000) run = report;
         } else if (exitCode) activity::Diagnose(run, message);
         run.scheduled = scheduled;
         run.copy = !scheduled && mode != SyncMode::Bidirectional;
         run.result = exitCode;
         run.account = analysis.binding.empty() ? AccountId(ReadConfig(root)) : analysis.binding;
+        if (!scheduled && exitCode == 0 && (analysis.deferredOneDrive || analysis.deferredGoogle)) {
+            run.cause = Cause::DeletionPending;
+            run.removeOneDrive = analysis.deferredOneDrive;
+            run.removeGoogle = analysis.deferredGoogle;
+        }
+        if (!scheduled && run.reviewDeletions()) {
+            run.maxDeletePercent = maxDeletePercent;
+            run.oneDriveFiles = analysis.oneDrive.size();
+            run.googleDriveFiles = analysis.google.size();
+            if (exitCode) for (const auto& row : plan) {
+                run.removeOneDrive += row.action == SyncAction::DeleteOneDrive;
+                run.removeGoogle += row.action == SyncAction::DeleteGoogle;
+            }
+            run.plannedRemovals = run.removeOneDrive + run.removeGoogle;
+        }
         if (exitCode == 0 && analysis.complete) {
             run.measured = true;
             run.verifySeconds = verifySeconds;

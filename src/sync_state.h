@@ -119,6 +119,7 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
     analysis.hasSharedBaseline = false;
     analysis.recovery = true;
     analysis.recoveryExpired = false;
+    analysis.deletionReviewPending = false;
     analysis.pendingMoves.clear();
     analysis.archiveGenerations.clear();
     analysis.recoveryCopies.clear();
@@ -126,6 +127,11 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
     try {
         auto data = ReadSharedSyncData(oneDrive, binding);
         auto other = oneDrive == google ? SyncJson{} : ReadSharedSyncData(google, binding);
+        const auto held = [](const SyncJson& item) {
+            return !item.empty() && item.at("baseline").value("deletionReviewPending", false);
+        };
+        const bool reviewPending = held(data) || held(other);
+        analysis.deletionReviewPending = reviewPending;
         if (oneDrive != google) {
             // A crash can interrupt either mirrored journal upload or final
             // commit. Replay the same intent and verify the files again.
@@ -133,7 +139,9 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
                 if (other.contains("moves")) std::swap(data, other);
                 else if (data.empty() || other.empty() ||
                     (!data.at("pending").get<bool>() && !other.at("pending").get<bool>()) ||
-                    !SameSyncBaseline(data.at("baseline"), other.at("baseline"), binding)) return false;
+                    (!SameSyncBaseline(data.at("baseline"), other.at("baseline"), binding) &&
+                     !(reviewPending && data.at("generation") == other.at("generation") &&
+                       data.at("pending") != other.at("pending")))) return false;
                 else if (!data.at("pending").get<bool>()) std::swap(data, other);
             }
             const auto& peer = other;
@@ -148,6 +156,8 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
         if (data.empty()) return false;
         const bool pending = data.at("pending").get<bool>();
         if (!LoadSyncBaseline(data.at("baseline").dump(), binding, analysis)) return false;
+        // A crash between the two mirrored writes must not lose a hold.
+        analysis.deletionReviewPending = reviewPending;
         if (pending) {
             // Keep recovery explicit; expiry permits comparison with this validated baseline.
             analysis.hasBaseline = false;
@@ -178,6 +188,9 @@ inline std::string UnattendedSyncBlocker(const SyncAnalysis& analysis, const std
     for (const auto& row : rows) {
         if (row.action == SyncAction::Blocked)
             return "Ambiguous paths prevent synchronization. No files were changed.";
+        if (analysis.deletionReviewPending && (IsArchiveDeletion(row.action) ||
+            row.action == SyncAction::MoveGoogle || row.action == SyncAction::MoveOneDrive))
+            return "Deletion review pending.";
         od += row.action == SyncAction::DeleteOneDrive;
         gd += row.action == SyncAction::DeleteGoogle;
     }

@@ -20,6 +20,9 @@ void Navigate(Tab target, Remedy action = Remedy::None, const CloudFolderHandoff
         g_page.reset();
         g_tab = target;
         if (target == Tab::Sync && !g_activity.running) {
+            if (action == Remedy::None && g_activity.oneDriveReady && g_activity.googleReady &&
+                !g_activity.entries.empty() && g_activity.entries.front().remedy == Remedy::ReviewDeletions)
+                action = Remedy::ReviewDeletions;
             g_page = cloudnav::CreateSyncPage(g_window, g_instance, g_demoMode, g_demoMigrationResult,
                                              action, action == Remedy::None ? g_syncPreview : 0);
         } else if (target == Tab::Folders) {
@@ -81,15 +84,21 @@ void ActivityRows(Canvas& c, int top, int count) {
         c.line(1462,top+31,1472,top+40,Ink,3);
         c.hit({362,top+1,1138,70},L"Collapse "+item.title,[]{g_expanded=-1; g_technical=false;});
         c.line(380,top+72,1484,top+72);
-        const auto tone=interrupted || g_technical ? Muted : Ink;
-        c.text(400,top+101,1060,g_technical ? item.when : item.reason.empty() ? item.status : item.reason,25,400,tone);
-        c.text(400,top+136,1060,g_technical ? item.technical : resumed ?
+        const bool technical=g_technical && !item.technical.empty();
+        const auto tone=interrupted || technical ? Muted : Ink;
+        c.text(400,top+101,1060,technical ? item.when : item.reason.empty() ? item.status : item.reason,25,400,tone);
+        c.text(400,top+136,1060,technical ? item.technical : resumed ?
             L"A new sync started at "+LocalClock(g_activity.started,true)+L"." : item.details,25,400,tone);
-        if (!item.technical.empty()) {
-            const std::wstring link=g_technical?L"Hide technical details":L"Technical details";
+        const bool review=selected==0 && item.remedy==Remedy::ReviewDeletions && !g_activity.running &&
+            g_activity.oneDriveReady && g_activity.googleReady;
+        if (review || !item.technical.empty()) {
+            const std::wstring link=review?L"Review deletions":technical?L"Hide technical details":L"Technical details";
             c.text(400,top+178,310,link,25,400,Blue);
             c.chevron(415+c.measure(link,25),top+180,false,Blue,16);
-            c.hit({392,top+156,300,52},link,[]{g_technical=!g_technical;});
+            c.hit({392,top+156,300,52},link,[review]{
+                if (review) Navigate(Tab::Sync,Remedy::ReviewDeletions);
+                else g_technical=!g_technical;
+            });
         } else {
             c.text(400,top+180,500,item.when,23,400,Muted);
         }
@@ -139,6 +148,7 @@ void Dashboard(Canvas& c) {
     const bool connected=a.oneDriveReady && a.googleReady;
     const auto action=a.running || a.entries.empty() ? Remedy::None : a.entries.front().remedy;
     const bool signIn=action==Remedy::OneDrive || action==Remedy::Google;
+    const bool review=action==Remedy::ReviewDeletions && connected;
     c.title(L"Dashboard");
     if (a.running) {
         c.rect({1247,101,256,57},ready?Blue:Muted,Clear,7);
@@ -146,6 +156,8 @@ void Dashboard(Canvas& c) {
         c.chevron(1470,129,false,White,18);
         if (ready) c.hit({1247,101,256,57},L"View progress",[]{Navigate(Tab::Sync);});
         c.hit({382,200,1097,114},L"Sync in progress",[]{Navigate(Tab::Sync);});
+    } else if (review) {
+        c.button({1183,101,320,57},L"Review deletions",[]{Navigate(Tab::Sync,Remedy::ReviewDeletions);},true,ready);
     } else if (signIn || (connected && action!=Remedy::None)) {
         const std::wstring label=action==Remedy::Google ? L"Reconnect Google Drive" :
             action==Remedy::OneDrive ? L"Reconnect OneDrive" : action==Remedy::Retry ? L"Retry sync" : L"Analyze changes";
@@ -179,9 +191,12 @@ void Dashboard(Canvas& c) {
         if (last.success) c.check(422,246);
         else c.glyph(422,246,0xE7BA,51,RGB(182,87,0));
         title=last.status;
-        detail=signIn ? L"Sign in again to resume syncing." : last.success ?
+        detail=review ? last.summary : signIn ? L"Sign in again to resume syncing." : last.success ?
             last.when+L"  ·  "+last.files+(last.size==L"—"?L"":L" synced  ·  "+last.size) : last.details;
-        c.hit({382,200,1097,114},title+L" — "+last.when,[]{openHistory(g_window);});
+        c.hit({382,200,1097,114},title+L" — "+last.when,[review]{
+            if (review) Navigate(Tab::Sync,Remedy::ReviewDeletions);
+            else openHistory(g_window);
+        });
     }
     c.text(472,238,1008,title,signIn?39:40,700);
     c.text(474,281,a.running?630:1000,detail,c.measure(detail)>(a.running?630:996)?23:a.running?25:26,400,Muted);

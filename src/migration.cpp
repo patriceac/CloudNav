@@ -132,6 +132,7 @@ struct DialogContext {
     bool cancellationConsistent = true;
     SyncAnalysis sync;
     std::vector<SyncRow> plan;
+    std::vector<unsigned char> deletionSelection;
     SyncMode mode = SyncMode::ToGoogle;
     TransferProgress transferProgress;
     std::unique_ptr<LiveSync> live;
@@ -793,7 +794,7 @@ void ApplySharedHistory(DialogContext& context, SyncAnalysis& analysis, const Sh
 bool RecoverArchivedOverwrites(DialogContext& context, SyncAnalysis& analysis, std::wstring& error);
 
 bool ReadCurrentSync(DialogContext& context, SyncAnalysis& analysis, std::wstring& error,
-    MigrationStage stage = MigrationStage::Analyzing, bool withHistory = false) {
+    MigrationStage stage = MigrationStage::Analyzing, bool withHistory = false, bool full = false) {
     analysis.binding = SyncBinding(context);
     analysis.complete = false;
     const auto originalConfig = ReadSyncFile(context.configPath);
@@ -821,7 +822,7 @@ bool ReadCurrentSync(DialogContext& context, SyncAnalysis& analysis, std::wstrin
         const auto log = context.logPath + (oneDrive ? L".onedrive" : L".google");
         const auto cache = context.configPath + L".inventory-" + Utf8ToWide(analysis.binding) + (oneDrive ? L".onedrive.json" : L".google.json");
         // Independent verification after writes must observe a fresh full listing.
-        if (!RunProcess(context, SyncInventoryArguments(config, remote, log, cache, context.fullInventory || stage == MigrationStage::Verifying),
+        if (!RunProcess(context, SyncInventoryArguments(config, remote, log, cache, full || context.fullInventory || stage == MigrationStage::Verifying),
             stage, accountError, nullptr, nullptr, &output, false, nullptr, cache)) {
             if (!accountError.empty()) accountError += L"\nListing log: " + log;
             context.listingFailed = true;
@@ -1107,10 +1108,9 @@ bool AcquireCloudLock(DialogContext& context, std::wstring& error) {
     return !context.cancelRequested;
 }
 
-bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
+bool ExecuteSyncPlan(DialogContext& context, std::wstring& error, const std::vector<unsigned char>& selection = {}) {
     if (context.cloudLockId.empty()) { error = L"The cloud sync lock is missing."; return false; }
-    ChangeStage(context, LiveSync::Transfer);
-    const auto& rows = context.plan;
+    auto& rows = context.plan;
     const auto moves = context.mode == SyncMode::Bidirectional ? context.sync.Moves() : std::vector<SyncMove>{};
     const auto checkpoint = [&](const char* phase) {
         if (context.syncTestStopAfter != phase) return true;
@@ -1120,17 +1120,50 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
     if (!context.sync.complete || std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.action == SyncAction::Blocked; })) {
         error = L"The plan contains blocked items. Fix them, then analyze again."; return false;
     }
-    // Execute the reviewed inventories without listing either account again.
-    // Account identity and local or cloud recovery history can invalidate this plan.
+    const bool reviewed = !selection.empty();
+    if ((reviewed && context.mode != SyncMode::Bidirectional) ||
+        (!reviewed && (context.task == Task::Copy || context.sync.deletionReviewPending) &&
+         std::any_of(rows.begin(), rows.end(), [](const auto& row) { return IsArchiveDeletion(row.action); }))) {
+        error = L"Review the removals before syncing."; return false;
+    }
+    if (context.sync.deletionReviewPending && !context.sync.hasBaseline &&
+        !context.sync.recoveryExpired && context.sync.pendingMoves.empty()) {
+        error = L"The previous sync was interrupted. Wait for recovery, then review removals again."; return false;
+    }
+    // Revalidate one-time approvals against fresh inventories under both locks.
+    // Ordinary plans still reuse the comparison and recheck just the history.
     SyncAnalysis currentState;
     currentState.binding = SyncBinding(context);
-    if (!RefreshSharedHistory(context, currentState, error)) return false;
+    if (reviewed) {
+        if (!ReadCurrentSync(context, currentState, error, MigrationStage::Analyzing, true, true)) return false;
+        const auto marker = WideToUtf8(kQuickSyncAccessMarker);
+        if ((context.sync.oneDrive.count(marker) || context.sync.google.count(marker) ||
+             !UnattendedSyncBlocker(context.sync, rows, kQuickSyncMaxDeletePercent).empty()) &&
+            !SyncAccessMarkerPresent(currentState, marker)) {
+            error = L"The scheduled sync access marker is missing from an account. No files changed."; return false;
+        }
+        if (!MatchesDeletionReview(context.sync, rows, selection, currentState)) {
+            error = L"The files changed since review. Analyze again before approving removals."; return false;
+        }
+    } else if (!RefreshSharedHistory(context, currentState, error)) return false;
     if (currentState.binding != context.sync.binding || currentState.baselineDocument != context.sync.baselineDocument ||
+        currentState.historyBinding != context.sync.historyBinding ||
         currentState.recovery != context.sync.recovery || currentState.recoveryExpired != context.sync.recoveryExpired ||
         currentState.sharedDocument != context.sync.sharedDocument) {
         error = L"Accounts or sync history changed since analysis. No transfer started: analyze again to review the plan.";
         return false;
     }
+    currentState = {};
+    std::set<std::string> deferred;
+    if (reviewed) for (size_t i = 0; i < rows.size(); ++i) {
+        auto& row = rows[i];
+        if (!IsArchiveDeletion(row.action) || selection[i]) continue;
+        deferred.insert(row.path);
+        ++(row.action == SyncAction::DeleteOneDrive ? context.sync.deferredOneDrive : context.sync.deferredGoogle);
+        row.action = SyncAction::None;
+        row.bytes = 0;
+    }
+    ChangeStage(context, LiveSync::Transfer);
     PostSyncMilestone(context, 10, MigrationStage::History, L"Sync safety checks complete");
     // A verified, unchanged pair needs no recovery journal or post-transfer scan.
     // Matching files with changed inventories still need a new shared baseline.
@@ -1157,8 +1190,9 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
         error = L"Unable to save the recovery journal."; return false;
     }
     const auto generation = context.sync.moveGeneration.empty() ? std::filesystem::path(stamp).generic_u8string() : context.sync.moveGeneration;
-    const SyncJson pendingBaseline = {{"version", 1}, {"binding", context.historyBinding},
-        {"oneDrive", SaveSyncInventory(context.sync.previousOneDrive)}, {"google", SaveSyncInventory(context.sync.previousGoogle)}};
+    // In a crash, no unexecuted approval survives. This includes the move checkpoint.
+    const auto pendingBaseline = SyncBaselineDocument(context.historyBinding, context.sync.previousOneDrive,
+        context.sync.previousGoogle, reviewed || context.sync.deletionReviewPending);
     if (!SaveSharedHistory(context, pendingBaseline, generation, true, error, moves, "copy", archives) || !checkpoint("journal")) return false;
     const auto baseArgs = [&](const wchar_t* command, const std::wstring& source, const std::wstring& destination) {
         return std::vector<std::wstring>{command, source, destination, L"--config", context.configPath,
@@ -1267,18 +1301,28 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error) {
         }
         LimitSyncVerification(context.sync, after, rows, WideToUtf8(suffix));
         const auto remaining = after.Plan(SyncMode::Bidirectional);
-        if (std::any_of(remaining.begin(), remaining.end(), [](const auto& row) {
-            return row.action != SyncAction::None && row.action != SyncAction::Ignored;
+        if (std::any_of(remaining.begin(), remaining.end(), [&](const auto& row) {
+            return row.action == SyncAction::Blocked ||
+                (row.action != SyncAction::None && row.action != SyncAction::Ignored && !deferred.count(row.path));
         })) {
             error = L"Differences remain after transfer. Analyze again; the previous history has been kept."; return false;
         }
-        const auto baselineOneDrive = SyncBaselineInventory(after.oneDrive, after.ignoredGooglePaths);
-        const SyncJson document = {{"version", 1}, {"binding", context.historyBinding}, {"oneDrive", SaveSyncInventory(baselineOneDrive)},
-            {"google", SaveSyncInventory(after.google)}};
+        auto baselineOneDrive = SyncBaselineInventory(after.oneDrive, after.ignoredGooglePaths);
+        // The last verified pair remains authoritative for an untouched path.
+        // Recording the surviving side alone would turn it into a new upload.
+        for (const auto& path : deferred) {
+            if (!SameReviewedPath(context.sync, after, path)) {
+                error = L"A deferred file changed during sync. Analyze again."; return false;
+            }
+            baselineOneDrive[path] = context.sync.previousOneDrive.at(path);
+            after.google[path] = context.sync.previousGoogle.at(path);
+        }
+        const auto document = SyncBaselineDocument(context.historyBinding, baselineOneDrive, after.google, !deferred.empty());
         PostSyncMilestone(context, 85, MigrationStage::History, L"Saving verified sync history");
         if (!SaveSharedHistory(context, document, generation, false, error)) return false;
         if (!WriteEvidence(state, document.dump())) { error = L"History was not saved. A recovery analysis will be needed."; return false; }
         if (!DeleteFileW((state + L".pending").c_str())) { error = L"The recovery journal could not be finalized. Analyze again."; return false; }
+        context.sync.deletionReviewPending = !deferred.empty();
     }
     // One-way copies intentionally leave the pair in merge/recovery mode:
     // they do not establish a successful bidirectional baseline.
@@ -1297,8 +1341,8 @@ int RunUnattendedSync(DialogContext& context, bool preview, bool publishHistory,
         if (!context.sync.hasBaseline || context.sync.recovery) {
             error = L"No verified sync history is available to publish. Run a two-way sync in CloudNav first."; return 3;
         }
-        const SyncJson baseline = {{"version", 1}, {"binding", context.historyBinding},
-            {"oneDrive", SaveSyncInventory(context.sync.previousOneDrive)}, {"google", SaveSyncInventory(context.sync.previousGoogle)}};
+        const auto baseline = SyncBaselineDocument(context.historyBinding, context.sync.previousOneDrive,
+            context.sync.previousGoogle, context.sync.deletionReviewPending);
         if (!SaveSharedHistory(context, baseline, SyncDigest(baseline.dump()), false, error)) return 1;
         if (!WriteEvidence(SyncStatePath(context), baseline.dump())) {
             error = L"Cloud history was published, but local upgrade state could not be saved."; return 1;
@@ -1323,6 +1367,8 @@ int RunUnattendedSync(DialogContext& context, bool preview, bool publishHistory,
 
 DWORD WINAPI WorkerProc(void* parameter) {
     auto& context = *static_cast<DialogContext*>(parameter);
+    std::vector<unsigned char> selection;
+    selection.swap(context.deletionSelection); // Consume it even if acquiring the lock fails.
     bool success = false;
     int unattendedCode = -1;
     std::wstring error;
@@ -1468,7 +1514,7 @@ DWORD WINAPI WorkerProc(void* parameter) {
         plan = sync.Plan(context.mode);
         if (success) PostAnalysisMilestone(context, kComparisonDone);
     } else if (context.task == Task::Copy) {
-        success = PrepareSharedHistory(context, error) && AcquireCloudLock(context, error) && ExecuteSyncPlan(context, error);
+        success = PrepareSharedHistory(context, error) && AcquireCloudLock(context, error) && ExecuteSyncPlan(context, error, selection);
     } else if (context.task == Task::QuickSync) {
         unattendedCode = RunUnattendedSync(context, false, false, kQuickSyncAccessMarker,
             kQuickSyncMaxDeletePercent, error);
@@ -1493,7 +1539,7 @@ DWORD WINAPI WorkerProc(void* parameter) {
         const int result = context.cancelRequested ? 4 : success ? 0 : !locked ? 2 : unattendedCode == 3 ? 3 : 1;
         const bool quick = context.task == Task::QuickSync;
         RecordActivity(false, context.mode, result, quick ? sync : context.sync, quick ? plan : context.plan,
-                       WideToUtf8(error), context.live ? context.live->VerifySeconds() : 0);
+                       WideToUtf8(error), context.live ? context.live->VerifySeconds() : 0, quick ? kQuickSyncMaxDeletePercent : 0);
     }
     context.live.reset();
     if (locked) ReleaseMutex(mutex);
@@ -1615,6 +1661,10 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
     std::wstring unlockError;
     if (!ReleaseCloudLock(context, unlockError)) { error += L" Cloud lock release failed. " + unlockError; result = 1; }
     const bool activityEligible = !preview && !publish && context.configPath == defaultConfig && resultPath == defaultResult;
+    const auto removalCount = [&](SyncAction action) {
+        return std::count_if(context.plan.begin(), context.plan.end(), [&](const auto& row) { return row.action == action; });
+    };
+    const auto removeOneDrive = removalCount(SyncAction::DeleteOneDrive), removeGoogle = removalCount(SyncAction::DeleteGoogle);
     const SyncJson report = {{"version", CLOUDNAV_VERSION}, {"exitCode", result}, {"success", result == 0},
         {"activityEligible", activityEligible},
         {"preview", preview}, {"publishedHistory", publish && result == 0}, {"elapsedMs", GetTickCount64() - started},
@@ -1622,9 +1672,8 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
         {"fullInventory", context.fullInventory}, {"archiveCandidates", context.archiveCandidates},
         {"archiveListings", context.archiveListings}, {"archiveMs", context.archiveMs},
         {"archiveMatches", context.sync.recoveryCopies.size()},
-        {"plannedRemovals", std::count_if(context.plan.begin(),context.plan.end(),[](const auto& r) {
-            return r.action==SyncAction::DeleteOneDrive || r.action==SyncAction::DeleteGoogle;
-        })},
+        {"plannedRemovals", removeOneDrive + removeGoogle}, {"removeOneDrive", removeOneDrive},
+        {"removeGoogle", removeGoogle}, {"maxDeletePercent", maxDeletePercent},
         {"message", WideToUtf8(error)}};
     if (!WriteEvidence(resultPath, report.dump(2))) result = 1;
     if (activityEligible) RecordActivity(true, context.mode, result, context.sync, context.plan, {},
@@ -2247,6 +2296,31 @@ int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath
                     context.sync.recovery && !context.sync.hasBaseline;
                 passed = WriteEvidence(statePath, local) && WriteEvidence(path, complete) &&
                     WriteEvidence(SharedHistoryPath(context, true), complete) && passed;
+            }
+            if (passed) {
+                step = "selectiveArchiveReview";
+                for (const auto& account : {context.oneDrivePath, context.googlePath})
+                    passed = passed && WriteEvidence(account + kQuickSyncAccessMarker, "fixture marker") &&
+                        WriteEvidence(account + L"approved.txt", "archive") && WriteEvidence(account + L"deferred.txt", "keep");
+                const auto approve = [&](SyncAction action) {
+                    std::vector<unsigned char> selected(context.plan.size());
+                    for (size_t i = 0; i < selected.size(); ++i) selected[i] = context.plan[i].action == action;
+                    return ExecuteSyncPlan(context, error, selected);
+                };
+                passed = passed && analyzeSync() && ExecuteSyncPlan(context, error) &&
+                    DeleteFileW((context.googlePath + L"approved.txt").c_str()) &&
+                    DeleteFileW((context.oneDrivePath + L"deferred.txt").c_str()) &&
+                    WriteEvidence(context.oneDrivePath + L"ordinary-addition.txt", "copy too") &&
+                    analyzeSync() && approve(SyncAction::DeleteOneDrive) && context.sync.deferredGoogle == 1 &&
+                    !std::filesystem::exists(context.oneDrivePath + L"approved.txt") &&
+                    read(context.googlePath + L"ordinary-addition.txt") == "copy too" &&
+                    RunUnattendedSync(context, false, false, kQuickSyncAccessMarker, 10, error) == 3 &&
+                    error == L"Deletion review pending." && read(context.googlePath + L"deferred.txt") == "keep" &&
+                    !std::filesystem::exists(context.oneDrivePath + L"deferred.txt");
+                if (passed) error.clear();
+                passed = passed && analyzeSync() && context.sync.deletionReviewPending && approve(SyncAction::DeleteGoogle) &&
+                    !std::filesystem::exists(context.googlePath + L"deferred.txt") && analyzeSync() &&
+                    context.sync.hasSharedBaseline && !context.sync.deletionReviewPending;
             }
             if (passed) {
                 step = "unattendedSyncPreview";

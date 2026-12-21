@@ -19,6 +19,9 @@ inline SyncMode SyncModeFromSetting(std::uint32_t value) {
     return value <= 2 ? static_cast<SyncMode>(value) : SyncMode::ToGoogle;
 }
 enum class SyncAction { None, ToGoogle, ToOneDrive, DeleteGoogle, DeleteOneDrive, KeepBoth, Ignored, Blocked, MoveGoogle, MoveOneDrive };
+inline bool IsArchiveDeletion(SyncAction action) {
+    return action == SyncAction::DeleteGoogle || action == SyncAction::DeleteOneDrive;
+}
 inline bool SyncChangesFiles(SyncAction action) {
     return action == SyncAction::ToGoogle || action == SyncAction::ToOneDrive ||
         action == SyncAction::DeleteGoogle || action == SyncAction::DeleteOneDrive || action == SyncAction::KeepBoth ||
@@ -397,6 +400,8 @@ struct SyncAnalysis {
     bool hasSharedBaseline = false;
     bool recovery = false;
     bool recoveryExpired = false;
+    bool deletionReviewPending = false;
+    size_t deferredOneDrive = 0, deferredGoogle = 0;
     std::string binding;
     std::string error;
     std::string baselineDocument;
@@ -556,6 +561,32 @@ struct SyncAnalysis {
     }
 };
 
+inline bool SameReviewedPath(const SyncAnalysis& before, const SyncAnalysis& now, const std::string& path) {
+    const auto same = [&](const SyncInventory& a, const SyncInventory& b) {
+        const auto x = a.find(path), y = b.find(path);
+        if (x == a.end() || y == b.end()) return x == a.end() && y == b.end();
+        return x->second == y->second && x->second.id == y->second.id;
+    };
+    return !FindIgnoredGooglePath(now.ignoredGooglePaths, path) &&
+        same(before.oneDrive, now.oneDrive) && same(before.google, now.google);
+}
+
+// Check the exact paths, actions and object versions under the lock before
+// using the one-off selection. A folder choice never applies to later arrivals.
+inline bool MatchesDeletionReview(const SyncAnalysis& reviewed, const std::vector<SyncRow>& rows,
+    const std::vector<unsigned char>& selected, const SyncAnalysis& now) {
+    if (!now.complete || selected.size() != rows.size()) return false;
+    const auto current = now.Plan(SyncMode::Bidirectional);
+    if (current.size() != rows.size()) return false;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (row.path != current[i].path || row.action != current[i].action ||
+            selected[i] > 1 || (selected[i] && !IsArchiveDeletion(row.action)) ||
+            (SyncChangesFiles(row.action) && !SameReviewedPath(reviewed, now, row.path))) return false;
+    }
+    return true;
+}
+
 inline void LimitSyncVerification(const SyncAnalysis& planned, SyncAnalysis& after,
     const std::vector<SyncRow>& rows, const std::string& conflictSuffix) {
     std::set<std::string> paths;
@@ -586,7 +617,7 @@ inline bool SyncBaselineUnchanged(const SyncAnalysis& analysis) {
             const auto previous = inventories.second->find(item.first);
             if (previous != inventories.second->end() && item.second.id != previous->second.id) return false;
         }
-    return analysis.complete && analysis.hasBaseline && analysis.hasSharedBaseline && !analysis.recovery &&
+    return analysis.complete && analysis.hasBaseline && analysis.hasSharedBaseline && !analysis.recovery && !analysis.deletionReviewPending &&
         SyncBaselineInventory(analysis.oneDrive, analysis.ignoredGooglePaths) == analysis.previousOneDrive &&
         analysis.google == analysis.previousGoogle;
 }
@@ -633,12 +664,23 @@ inline std::uint64_t SyncPlannedBytes(const SyncAnalysis& analysis, const std::v
     return total;
 }
 
+// A held baseline keeps the previous verified pair for deferred paths. Older
+// workers must reject this version rather than delete those survivors.
+inline SyncJson SyncBaselineDocument(const std::string& binding, const SyncInventory& oneDrive,
+    const SyncInventory& google, bool reviewPending) {
+    SyncJson baseline = {{"version", reviewPending ? 2 : 1}, {"binding", binding},
+        {"oneDrive", SaveSyncInventory(oneDrive)}, {"google", SaveSyncInventory(google)}};
+    if (reviewPending) baseline["deletionReviewPending"] = true;
+    return baseline;
+}
+
 inline bool LoadSyncBaseline(const std::string& document, const std::string& binding, SyncAnalysis& analysis) {
     analysis.hasSharedBaseline = false;
     try {
         const auto json = SyncJson::parse(document);
         std::string error;
-        if (json.at("version") != 1 || json.at("binding") != binding ||
+        const bool held = json.value("deletionReviewPending", false);
+        if (json.at("version") != (held ? 2 : 1) || json.at("binding") != binding ||
             !ReadSyncInventoryRows(json.at("oneDrive"), analysis.previousOneDrive, error) ||
             !ReadSyncInventoryRows(json.at("google"), analysis.previousGoogle, error)) return false;
         if (analysis.previousOneDrive.size() != analysis.previousGoogle.size()) return false;
@@ -647,6 +689,7 @@ inline bool LoadSyncBaseline(const std::string& document, const std::string& bin
             if (other == analysis.previousGoogle.end() || !SyncEquivalent(item.second, other->second)) return false;
         }
         analysis.hasBaseline = true;
+        analysis.deletionReviewPending = held;
         return true;
     } catch (...) { return false; }
 }

@@ -45,5 +45,30 @@ inline void RunSyncViewTests() {
     rows[5].action = SyncAction::Blocked;
     assert(Classify(rows[5]) == Group::Blocked && Operation(rows[5]) == Filter::Blocked);
     assert(Number(186742) == L"186,742" && Size(2ULL << 20) == L"2 MB");
+
+    const std::vector<SyncRow> pending{
+        {"Dev/Test/node_modules/pkg/a.js",'+',SyncAction::DeleteOneDrive},
+        {"Dev/Test/node_modules/b.js",'+',SyncAction::DeleteOneDrive},
+        {"Dev/Test/.git/config",'-',SyncAction::DeleteGoogle},
+        {"Dev/Test/readme.txt",'+',SyncAction::DeleteOneDrive},
+        {"Dev/Test/notes.txt",'+',SyncAction::DeleteOneDrive},
+        {"Dev/Test/node_modules/new.js",'+',SyncAction::ToGoogle}};
+    std::vector<unsigned char> selected(pending.size());
+    Browser review;
+    review.group=Group::Deletions;
+    review.rebuild(pending);
+    assert(review.count()==5 && review.visible.size()==4);
+    assert(review.branches[review.visible[0].index].name=="Dev / Test");
+    const size_t modules=review.visible[1].index;
+    assert(review.branches[modules].name=="node_modules" && review.branches[review.visible[3].index].count==2);
+    review.checkFolder(modules,true,selected);
+    review.reviewCounts(pending,selected);
+    assert(review.branches.front().checked==2 && review.branches.front().onOneDrive==4 && !selected.back());
+    review.query=L".git";
+    review.rebuild(pending);
+    review.checkFolder(0,true,selected);
+    assert(selected==std::vector<unsigned char>({1,1,1,0,0,0}));
+    review.checkFolder(0,false,selected);
+    assert(selected==std::vector<unsigned char>({1,1,0,0,0,0}));
 }
 }

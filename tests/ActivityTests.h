@@ -31,6 +31,19 @@ inline void TestActivity() {
     Diagnose(expired, "Google Drive: invalid_grant");
     Diagnose(safety, "Removal limit exceeded. Review the plan in CloudNav.");
     assert(unknown.cause == Cause::Unknown && expired.cause == Cause::Google && safety.cause == Cause::RemovalLimit);
+    safety.result = 3; safety.completed = 300; safety.scheduled = true;
+    std::vector<Run> reviews{safety};
+    safety.plannedRemovals = 40787;
+    assert(safety.reviewDeletions() && Remember(reviews, safety));
+    assert(!reviews.front().removeOneDrive && !reviews.front().removeGoogle); // Legacy total has no direction.
+    safety.removeOneDrive = 40787;
+    assert(Remember(reviews, safety) && !Remember(reviews, safety) && reviews.size() == 1);
+    Run deferred;
+    Diagnose(deferred, "Deletion review pending.");
+    deferred.result = 0;
+    assert(deferred.cause == Cause::DeletionPending && deferred.reviewDeletions());
+    deferred.result = 3;
+    assert(deferred.reviewDeletions());
     cloudnav::DashboardActivity live;
     live.stage=2; live.eta=60; live.stepEta=true;
     worker.account="pair"; worker.verifySeconds=45;

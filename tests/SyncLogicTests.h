@@ -265,6 +265,25 @@ inline void RunSyncLogicTests() {
         return row.action == SyncAction::DeleteOneDrive;
     })); // archive unchanged survivors rather than recreating deleted paths
     assert(UnattendedSyncBlocker(loaded, recoveryPlan, 100).empty());
+    {
+        std::vector<unsigned char> selection(recoveryPlan.size(), 1);
+        assert(!selection.empty() && MatchesDeletionReview(loaded, recoveryPlan, selection, loaded));
+        auto stale = loaded;
+        stale.oneDrive.begin()->second.id = "different-object";
+        assert(!MatchesDeletionReview(loaded, recoveryPlan, selection, stale));
+        selection.pop_back();
+        assert(!MatchesDeletionReview(loaded, recoveryPlan, selection, loaded));
+        const auto held = SyncBaselineDocument("account-pair", loaded.previousOneDrive, loaded.previousGoogle, true);
+        const auto interrupted = SharedSyncState(held, "selective", true, 1000);
+        for (const auto& peer : {shared, interrupted}) {
+            auto resumed = loaded;
+            assert(!LoadSharedSyncState(interrupted, peer, "account-pair", resumed, 2800));
+            assert(resumed.recoveryExpired && resumed.deletionReviewPending);
+            assert(UnattendedSyncBlocker(resumed, recoveryPlan, 100) == "Deletion review pending.");
+            assert(UnattendedSyncBlocker(resumed, {{"file", '+', SyncAction::MoveGoogle}}, 100) == "Deletion review pending.");
+            assert(UnattendedSyncBlocker(resumed, {}, 100).empty());
+        }
+    }
     for (auto remove : {SyncAction::DeleteGoogle, SyncAction::DeleteOneDrive})
         assert(!UnattendedSyncBlocker(loaded, {{"file", '+', remove}}, 10).empty());
     assert(UnattendedSyncBlocker(loaded, {{"file", '*', SyncAction::KeepBoth}}, 10).empty());

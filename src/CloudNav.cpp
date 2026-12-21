@@ -1572,6 +1572,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
             g_demoMode=g_fixture=true;
             const std::wstring screen=arguments[++index];
             if (screen==L"live" || screen==L"error") activityFixture=screen==L"live"?1:2;
+            if (screen==L"review") activityFixture=4;
             if (screen==L"settings") g_firstTab=Tab::Settings;
             if (screen==L"folders") { g_firstTab=Tab::Folders; g_folderPreview=true; }
             if (screen==L"sync" || screen==L"summary" || screen==L"files") {

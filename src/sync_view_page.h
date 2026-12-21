@@ -6,6 +6,11 @@ class SyncPage final : public view::Page {
     SyncMode direction;
     std::wstring phase = L"Ready to analyze", stats, details;
     bool interrupted = false;
+    bool reviewRequested = false;
+    size_t pendingDeletions = 0;
+    bool reviewOpen() const {
+        return state.analyzed && plan.browsing && plan.browser.group == sync_view::Group::Deletions;
+    }
     bool canAnalyze() const { return state.oneDriveReady && state.googleReady && !state.running; }
     bool canApply() const {
         return !state.running && state.analyzed && state.sync.complete && state.sync.error.empty() &&
@@ -31,6 +36,8 @@ class SyncPage final : public view::Page {
     void start(Task task) {
         if (!state.dialog || state.running || (task == Task::Analyze && !canAnalyze()) || (task == Task::Copy && !canApply())) return;
         if (task != Task::Copy) {
+            pendingDeletions = 0;
+            state.deletionSelection.clear();
             state.sync = {};
             state.plan.clear();
             plan.reset();
@@ -125,6 +132,15 @@ class SyncPage final : public view::Page {
             state.sync = std::move(update.sync);
             state.plan = std::move(update.plan);
             plan.reset();
+            // Only a completed comparison stopped specifically for deletions is reviewable.
+            if (state.quickSync && !cancelled && update.unattendedCode == 3 && state.sync.complete &&
+                (update.message.find(L"Removal limit exceeded") == 0 || update.message.find(L"Deletion review pending") == 0) &&
+                plan.summary.count(sync_view::Group::Deletions)) {
+                interrupted = state.quickSync = false;
+                state.analyzed = reviewRequested = true;
+            }
+        } else if (update.task == Task::Copy) {
+            plan.reset();
         }
         if (interrupted) {
             const bool review = state.quickSync && update.unattendedCode == 3;
@@ -151,9 +167,16 @@ class SyncPage final : public view::Page {
             if (state.analyzed) {
                 WriteMilestone(state,L"analysis-ready.json",state.sawAnalyzeProgress && canApply());
                 WriteMilestone(state,L"analysis-summary.json",state.sync.complete);
+                if (direction == SyncMode::Bidirectional && plan.summary.count(sync_view::Group::Deletions) &&
+                    (reviewRequested || state.sync.deletionReviewPending)) plan.browse(sync_view::Group::Deletions);
+            } else if (state.copied && pendingDeletions) {
+                phase = L"Selected changes applied";
+                stats = sync_view::Files(pendingDeletions) + L" still awaiting deletion approval.";
+                details = L"Unchecked files are still in place. Review them when you’re ready.";
             }
             if (state.copied && !state.quickSync) WriteMilestone(state,L"copied.json",state.progressConsistent);
         }
+        reviewRequested = false;
         if (state.closeRequested) PostMessageW(window,WM_CLOSE,0,0);
         else if (auth) RestoreAuthenticationFocus(window);
         if (auth || IsSyncTask(update.task)) view::refreshState(window);
@@ -165,6 +188,8 @@ class SyncPage final : public view::Page {
             SyncModeLabel(SyncMode::Bidirectional)},static_cast<int>(direction));
         if (state.running || chosen < 0 || chosen > 2 || chosen == static_cast<int>(direction)) return;
         direction = static_cast<SyncMode>(chosen);
+        state.deletionSelection.clear();
+        pendingDeletions = 0;
         if (!SaveSyncMode(state.demoMode,direction))
             MessageBoxW(window,L"The direction was changed for this session only.",L"CloudNav",MB_ICONWARNING);
         if (state.analyzed) {
@@ -187,19 +212,38 @@ class SyncPage final : public view::Page {
         if (!canApply()) return;
         const bool sync = direction == SyncMode::Bidirectional;
         const auto& summary = plan.summary;
-        if (summary.large() || summary.count(sync_view::Group::Deletions) || summary.count(sync_view::Group::Moves) ||
-            summary.count(sync_view::Group::Conflicts) || state.sync.recovery) {
-            std::wstring review = std::wstring(SyncModeLabel(direction)) + L"\r\n" + sync_view::Number(summary.changes) +
-                L" changes  ·  " + summary.size + L" to transfer.\r\n";
-            for (auto group : summary.groups) review += std::wstring(L"\r\n") + sync_view::Label(group) + L"  " +
-                sync_view::Number(summary.count(group));
-            review += sync ?
-                L"\r\n\r\nRemovals and overwritten files are archived. Moves remove the old path after verification." :
-                L"\r\n\r\nNewer source files overwrite older copies without archiving. Other destination files are kept.";
-            if (state.sync.recovery) review += L"\r\nThis sync will recover from an interrupted operation.";
-            if (!ui::Confirm(window,L"CloudNav — review changes",L"Apply the reviewed changes?",review,
-                             sync ? L"Sync files" : L"Copy files", true)) return;
+        const auto removals = summary.count(sync_view::Group::Deletions);
+        if (removals && !reviewOpen()) {
+            plan.browse(sync_view::Group::Deletions);
+            return;
         }
+        const auto selected = removals ? plan.selectedCount() : 0;
+        if (removals && (!sync || !selected || selected > removals || plan.selected.size() != state.plan.size())) return;
+        const auto pending = removals - selected;
+        if (summary.large() || removals || summary.count(sync_view::Group::Moves) ||
+            summary.count(sync_view::Group::Conflicts) || state.sync.recovery) {
+            std::wstring review = std::wstring(SyncModeLabel(direction)) + L"\r\n" + sync_view::Number(summary.changes - pending) +
+                L" changes  ·  " + summary.size + L" to transfer.\r\n";
+            for (auto group : summary.groups) {
+                if (group == sync_view::Group::Deletions) {
+                    size_t od = 0;
+                    for (size_t i = 0; i < state.plan.size(); ++i)
+                        if (plan.selected[i] && state.plan[i].action == SyncAction::DeleteOneDrive) ++od;
+                    if (od) review += L"\r\nRemove from OneDrive  " + sync_view::Number(od);
+                    if (selected > od) review += L"\r\nRemove from Google Drive  " + sync_view::Number(selected - od);
+                    if (pending) review += L"\r\nKeep pending for review  " + sync_view::Number(pending);
+                } else review += std::wstring(L"\r\n") + sync_view::Label(group) + L"  " + sync_view::Number(summary.count(group));
+            }
+            review += sync ? L"\r\n\r\nRemoved and overwritten files are saved in .CloudNav-history." :
+                L"\r\n\r\nNewer source files overwrite older copies without archiving. Other destination files are kept.";
+            if (summary.count(sync_view::Group::Moves)) review += L"\r\nMoves remove the old path after verification.";
+            if (state.sync.recovery) review += L"\r\nThis sync will recover from an interrupted operation.";
+            if (pending) review += L"\r\nUnchecked removals require a separate approval.";
+            if (!ui::Confirm(window,L"CloudNav — review changes",L"Apply the reviewed changes?",review,
+                             removals ? L"Approve once and sync" : sync ? L"Sync files" : L"Copy files", true)) return;
+        }
+        pendingDeletions = pending;
+        if (removals) state.deletionSelection = plan.selected;
         start(Task::Copy);
     }
 
@@ -302,7 +346,9 @@ public:
         state.instance = instance;
         state.demoMode = demo || preview != 0;
         state.demoResultPath = demoResult;
-        direction = action == Remedy::Retry || action == Remedy::Analyze || preview ? SyncMode::Bidirectional : LoadSyncMode(state.demoMode);
+        reviewRequested = action == Remedy::ReviewDeletions;
+        direction = action == Remedy::Retry || action == Remedy::Analyze || reviewRequested || preview ?
+            SyncMode::Bidirectional : LoadSyncMode(state.demoMode);
         state.configPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\rclone.conf";
         state.logPath = LocalAppDataPath() + L"\\CloudNav\\Migration\\migration.log";
         if (!state.demoMode) EnsureParentDirectory(state.configPath);
@@ -319,7 +365,8 @@ public:
             phase = L"Unable to start synchronization";
             interrupted = true;
         } else if (action == Remedy::Retry) start(Task::QuickSync);
-        else if (action == Remedy::Analyze) start(Task::Analyze);
+        else if (reviewRequested && state.demoMode) previewPlan(4);
+        else if (action == Remedy::Analyze || reviewRequested) start(Task::Analyze);
         else if (action == Remedy::Google) start(Task::AuthenticateGoogle);
         else if (action == Remedy::OneDrive) start(Task::AuthenticateOneDrive);
         else if (preview) previewPlan(preview);
@@ -333,7 +380,8 @@ public:
         }
         DeleteCriticalSection(&state.processLock);
     }
-    bool leave() override { return !state.running; }
+    // A scheduled run may start while the confirmation dialog owns this page.
+    bool leave() override { return !state.running && IsWindowEnabled(window); }
     bool close() override {
         if (!state.running) return true;
         state.closeRequested = true;
@@ -356,6 +404,11 @@ public:
     void paint(view::Canvas& c) override {
         using namespace view;
         using namespace sync_view;
+        if (!state.running && reviewOpen()) {
+            c.title(L"Review deletions");
+            plan.review(c,canApply(),[this]{transfer();});
+            return;
+        }
         c.title(L"Synchronization");
         if (!state.running && plan.browsing) { plan.detail(c); return; }
         const int right = c.width-33;
@@ -366,12 +419,16 @@ public:
             c.button({right-197,101,197,56},L"Cancel",[this]{cancel();},false,!state.cancelRequested);
         else if (ready || (state.copied && !state.quickSync)) {
             const bool sync = direction == SyncMode::Bidirectional;
-            const auto primary = state.copied ? L"Set up folders" : large ? (sync ? L"Review & sync" : L"Review & copy") :
+            const bool review = state.copied ? pendingDeletions > 0 : summary.count(Group::Deletions) > 0;
+            const auto primary = review ? L"Review deletions" : state.copied ? L"Set up folders" : large ? (sync ? L"Review & sync" : L"Review & copy") :
                 summary.changes ? (sync ? L"Sync " : L"Copy ") + Files(summary.changes) : L"Finish";
-            const int w = large || state.copied ? 248 : 223;
+            const int w = review ? 274 : large || state.copied ? 248 : 223;
             c.button({right-w-(large ? 222 : 226),101,212,56},L"Analyze again",[this]{start(Task::Analyze);});
-            c.button({right-w,101,w,56},primary,[this]{if (state.copied) cutover(); else transfer();},
-                true,state.copied || canApply(),state.copied ? 0xe8b7 : 0xe895);
+            c.button({right-w,101,w,56},primary,[this]{
+                if (state.copied && pendingDeletions) {reviewRequested = true; start(Task::Analyze);}
+                else if (state.copied) cutover();
+                else transfer();
+            },true,state.copied || canApply(),review ? 0 : state.copied ? 0xe8b7 : 0xe895);
         } else {
             c.button({right-206,101,206,56},state.copied ? L"Analyze again" : L"Analyze",
                 [this]{start(Task::Analyze);},true,canAnalyze(),0xe721);
@@ -403,7 +460,18 @@ void SyncPage::previewPlan(int preview) {
     data.complete = true;
     constexpr std::uint64_t mb = 1024 * 1024;
     const std::string now = "2026-10-11T11:00:00Z", before = "2026-10-10T11:00:00Z";
-    if (preview == 1) {
+    if (preview == 4) {
+        data.hasBaseline = true;
+        const auto batch = [&](const std::string& folder, int count) {
+            for (int i=1; i<=count; ++i) data.oneDrive[folder+"/"+std::to_string(i)+".dat"] = {1024,now};
+        };
+        batch("Unchanged",8292);
+        data.google = data.oneDrive;
+        batch("Dev/Sample project/node_modules",40468);
+        batch("Dev/Sample project/.git",59);
+        batch("Dev/Sample project",260);
+        data.previousOneDrive = data.previousGoogle = data.oneDrive;
+    } else if (preview == 1) {
         data.oneDrive = {{"Trip plan.pdf",{2*mb,now}}, {"Budget.xlsx",{8*mb,now}}, {"Notes.docx",{mb,before}}};
         data.google = {{"Coast.jpg",{12*mb,now}}, {"Notes.docx",{2*mb,now}}, {"Budget.xlsx",{7*mb,before}}};
     } else {
@@ -443,6 +511,7 @@ void SyncPage::previewPlan(int preview) {
     state.analyzed = true;
     phase = L"Analysis complete";
     plan.reset();
+    if (preview == 4) plan.browse(sync_view::Group::Deletions);
     if (preview == 3) {
         plan.browse(sync_view::Group::Google);
         const auto& folders = plan.browser.branches.front().children;

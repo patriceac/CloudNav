@@ -88,19 +88,29 @@ struct PlanView {
     Browser browser;
     bool browsing = false;
     int capacity = 9;
+    std::vector<unsigned char> selected;
+
+    size_t selectedCount() const {
+        return static_cast<size_t>(std::count(selected.begin(),selected.end(),1));
+    }
 
     void reset() {
         browsing = false;
         browser = {};
+        selected.assign(rows.size(),0);
         summary = Summary(analysis, rows);
+    }
+    void rebuild() {
+        browser.rebuild(rows);
+        if (browser.group == Group::Deletions) browser.reviewCounts(rows,selected);
+        redraw(owner);
     }
     void browse(Group group) {
         if (busy) return;
         browsing = true;
         browser = {};
         browser.group = group;
-        browser.rebuild(rows);
-        redraw(owner);
+        rebuild();
     }
     void scroll(int delta) {
         browser.top = std::clamp(browser.top + delta, 0, (std::max)(0, static_cast<int>(browser.visible.size()) - capacity));
@@ -225,12 +235,150 @@ struct PlanView {
         c.hit({c.width-231,y-28,204,56},L"View history",[this]{openHistory(owner);});
         if (large) groups(c); else compactTable(c);
     }
-    void detail(Canvas& c) {
+    void backToSummary(Canvas& c) {
         const Box back{c.width-318,101,288,54};
         c.rect(back,White,Border,8);
         c.arrow(back.x+40,128,false,30);
         c.text(back.x+65,126,204,L"Back to summary",26,400,Ink,Center);
         c.hit(back,L"Back to summary",[this]{ browsing = false; redraw(owner); });
+    }
+    void scrollbar(Canvas& c, int top, int height) {
+        const int total = static_cast<int>(browser.visible.size());
+        if (total <= capacity) return;
+        const int track = height-20, thumb = (std::max)(36,track*capacity/total);
+        const int offset = MulDiv(browser.top,track-thumb,total-capacity);
+        c.scrollThumb({c.width-46,top+10+offset,8,thumb},track-thumb,total-capacity,browser.top,
+            [this](int first){scroll(first-browser.top);});
+        c.hit({c.width-54,top,21,offset+10},L"Previous files",[this]{scroll(-capacity);});
+        c.hit({c.width-54,top+10+offset+thumb,21,track-offset-thumb+10},L"Next files",[this]{scroll(capacity);});
+    }
+    void reviewCheck(Canvas& c, int y, Browser::Item item, const std::wstring& name, size_t count, size_t checked) {
+        const bool all = count && checked == count;
+        c.rect({379,y-15,31,31},checked?Blue:White,checked?Blue:RGB(85,92,101),5,checked?1:2);
+        if (all) {
+            c.line(387,y,393,y+6,White,3);
+            c.line(393,y+6,404,y-6,White,3);
+        } else if (checked) c.line(387,y,403,y,White,3);
+        if (count) c.hit({356,y-27,72,54},(all?L"Clear ":L"Select ")+name,[this,item,all,scope=browser.query] {
+            if (busy || !browsing || browser.group!=Group::Deletions || scope!=browser.query) return;
+            if (item.folder) browser.checkFolder(item.index,!all,selected);
+            else if (item.index<rows.size() && Classify(rows[item.index])==Group::Deletions) selected[item.index]=!all;
+            browser.reviewCounts(rows,selected);
+        });
+    }
+    void review(Canvas& c, bool canApprove, std::function<void()> approve) {
+        backToSummary(c);
+        const int dx=c.width-1536, w=c.width-382, bottom=c.height-174;
+        const auto count=summary.count(Group::Deletions), od=summary.deleteOneDrive, gd=count-od;
+        const bool mixed=od && gd, searching=!browser.query.empty();
+        const auto share=[](size_t n,size_t total) {
+            wchar_t value[32]={};
+            swprintf_s(value,L"%.1f%%",total ? 100.0*static_cast<double>(n)/static_cast<double>(total) : 0.0);
+            return std::wstring(value);
+        };
+        const std::wstring provider=od?L"OneDrive":L"Google Drive";
+        const auto account=mixed ? L"both accounts" : provider;
+        const auto title=Number(count)+(count==1?L" proposed deletion on ":L" proposed deletions on ")+account;
+        const auto missing=mixed ? Number(od)+L" on OneDrive   •   "+Number(gd)+L" on Google Drive" :
+            std::wstring(count==1?L"This file is missing from ":L"These files are missing from ")+(od?L"Google Drive.":L"OneDrive.");
+        const auto ratio=mixed ? share(od,analysis.oneDrive.size())+L" of OneDrive files  •  "+
+            share(gd,analysis.google.size())+L" of Google Drive files" :
+            share(count,od?analysis.oneDrive.size():analysis.google.size())+L" of "+provider+L" files";
+        c.rect({351,189,w,151},RGB(255,250,242),RGB(249,161,7),13);
+        c.glyph(406,227,0xe7ba,43,RGB(242,144,0));
+        c.text(452,227,w-117,title,34,700);
+        c.text(452,267,w-117,missing,26,400,Muted);
+        c.text(452,303,w-117,ratio+L"  •  10% automatic limit",26,400,Muted);
+
+        c.search({352,372,c.width-697,53},browser.query,[this](std::wstring value) {
+            if (busy || !browsing || value==browser.query) return;
+            browser.query=std::move(value); rebuild();
+        });
+        const auto grouping=searching ? L"Search results" : browser.grouped ? L"Grouped by folder" : L"Flat list";
+        c.glyph(1262+dx,399,0xe8b7,33,Muted);
+        c.text(1292+dx,398,215,grouping,26,400,Muted);
+        if (!searching) c.hit({1238+dx,372,268,53},grouping,[this] {
+            browser.grouped=!browser.grouped; rebuild();
+        });
+
+        c.rect({351,450,w,bottom-450});
+        c.rect({352,451,w-2,55},RGB(234,239,247),Clear,9);
+        c.rect({352,491,w-2,15},RGB(234,239,247),Clear,0);
+        const auto& root=browser.branches.front();
+        reviewCheck(c,477,{0,0,true},searching?L"matches":L"all",root.count,root.checked);
+        c.text(473,477,384,L"Name",26,400,Muted);
+        c.text(1064+dx,477,131,L"Files",26,400,Muted);
+        c.text(1220+dx,477,247,L"Remove from",26,400,Muted);
+        c.line(352,506,c.width-32,506);
+        capacity=(bottom-506)/60;
+        const int total=static_cast<int>(browser.visible.size());
+        browser.top=(std::min)(browser.top,(std::max)(0,total-capacity));
+        if (!total) c.text(382,542,w-60,L"No matching files.",26,400,Muted);
+        for (int i=0; i<capacity && i+browser.top<total; ++i) {
+            const auto item=browser.visible[i+browser.top];
+            const auto* folder=item.folder ? &browser.branches[item.index] : nullptr;
+            const auto name=Wide(folder ? folder->name : rows[item.index].path);
+            const auto files=folder ? folder->count : 1;
+            const auto checked=folder ? folder->checked : selected[item.index];
+            const auto oneDrive=folder ? folder->onOneDrive : rows[item.index].action==SyncAction::DeleteOneDrive;
+            const int y=536+i*60, indent=(std::min)(item.depth,10)*27;
+            if (checked==files) c.rect({352,y-29,w-2,59},RGB(218,236,255),Clear,0);
+            reviewCheck(c,y,item,name,files,checked);
+            const Box row{429,y-29,c.width-484,58};
+            if (folder) {
+                c.chevron(450+indent,y,folder->expanded);
+                c.rect({489+indent,y-15,16,10},RGB(250,173,10),Clear,3);
+                c.rect({489+indent,y-10,35,24},RGB(255,213,48),RGB(239,162,9),3);
+                c.hit(row,name,[this,item] {if (browser.tree() && item.index<browser.branches.size()) browser.toggle(item.index);});
+            } else {
+                FileIcon(c,506+indent,y,rows[item.index].path);
+                c.hit(row,name,[this,item] {inspect(item.index);});
+            }
+            auto label=!folder && browser.tree()?name.substr(name.find_last_of(L'/')+1):name;
+            const int width=454+dx-indent, weight=folder?700:400;
+            for (auto cut=name.find(L'/'); cut!=name.npos && (folder || !browser.tree()) &&
+                    c.measure(label,26,weight)>width; cut=name.find(L'/',cut+1))
+                label=(folder?L"… /":L"…/")+name.substr(cut+1);
+            c.text(546+indent,y-1,width,label,26,weight);
+            c.text(1010+dx,y-1,127,Number(files),26,400,Ink,Right);
+            const bool both=oneDrive && oneDrive<files;
+            if (oneDrive) c.logo({1215+dx,y-12,37,24},true);
+            if (oneDrive<files) c.logo({(both?1257:1218)+dx,y-14,32,28},false);
+            c.text((both?1302:1272)+dx,y-1,both?175:206,both?L"Both accounts":oneDrive?L"OneDrive":L"Google Drive",26);
+            c.line(352,y+30,c.width-32,y+30);
+        }
+        scrollbar(c,506,bottom-506);
+
+        const int y=c.height-137;
+        const auto n=selectedCount();
+        auto status=Number(n)+L" selected  •  "+Number(count-n)+L" pending";
+        if (searching && n>root.checked) status+=L"  •  "+Number(n-root.checked)+L" outside search";
+        c.rect({339,y,c.width-358,103});
+        c.rect({364,y+36,36,29},White,Ink,3,3);
+        c.rect({361,y+32,42,9},White,Ink,3,3);
+        c.line(376,y+47,388,y+47,Ink,2);
+        c.text(423,y+32,(searching?528:646)+dx,status,searching?21:24,700);
+        c.text(424,y+62,646+dx,L"Recoverable in .CloudNav-history on "+(mixed?L"the original account":provider),22);
+        if (searching && n) {
+            c.text(956+dx,y+51,112,L"Clear all",22,600,Blue,Center);
+            c.hit({956+dx,y+26,112,51},L"Clear all",[this] {
+                std::fill(selected.begin(),selected.end(),std::uint8_t{}); browser.reviewCounts(rows,selected);
+            });
+        }
+        c.rect({1084+dx,y+27,112,51},White,Border,8);
+        c.text(1084+dx,y+51,112,L"Cancel",22,600,Ink,Center);
+        c.hit({1084+dx,y+27,112,51},L"Cancel",[this] {
+            std::fill(selected.begin(),selected.end(),std::uint8_t{}); browsing=false;
+        });
+        const auto label=L"Approve "+Number(n)+L" & sync";
+        const Box action{1215+dx,y+27,284,51};
+        const bool enabled=canApprove && n>0;
+        c.rect(action,enabled?Blue:RGB(234,237,241),enabled?Blue:Border,7);
+        c.text(action.x,y+51,action.w,label,c.measure(label,24,600)>270?21:24,600,enabled?White:Muted,Center);
+        if (enabled) c.hit(action,label,std::move(approve));
+    }
+    void detail(Canvas& c) {
+        backToSummary(c);
         const auto group = browser.group;
         const bool provider = group == Group::Google || group == Group::OneDrive;
         if (provider) c.logo({357,209,51,46},group == Group::OneDrive);
@@ -260,9 +408,9 @@ struct PlanView {
         c.chevron(c.width-60,315,true);
         c.hit(filterBox,L"All actions",[this,filterBox]{
             if (busy || !browsing) return;
-            const int selected = popup(owner,filterBox,filters,static_cast<int>(browser.filter));
-            if (selected < 0 || busy || !browsing) return;
-            browser.filter = static_cast<Filter>(selected); browser.rebuild(rows); redraw(owner);
+            const int choice = popup(owner,filterBox,filters,static_cast<int>(browser.filter));
+            if (choice < 0 || busy || !browsing) return;
+            browser.filter = static_cast<Filter>(choice); browser.rebuild(rows); redraw(owner);
         });
         const int widthList = c.width-383;
         c.rect({352,376,widthList,c.height-398});
@@ -297,14 +445,7 @@ struct PlanView {
             c.line(353,y-31,c.width-32,y-31);
         }
         if (total) c.line(353,438+62*(std::min)(capacity,total),c.width-32,438+62*(std::min)(capacity,total));
-        if (total > capacity) {
-            const int track = c.height-480, thumb = (std::max)(36,track*capacity/total);
-            const int offset = MulDiv(browser.top,track-thumb,total-capacity);
-            c.scrollThumb({c.width-46,448+offset,8,thumb},track-thumb,total-capacity,browser.top,
-                [this](int first){scroll(first-browser.top);});
-            c.hit({c.width-54,438,21,offset+10},L"Previous files",[this]{scroll(-capacity);});
-            c.hit({c.width-54,448+offset+thumb,21,track-offset-thumb+10},L"Next files",[this]{scroll(capacity);});
-        }
+        scrollbar(c,438,c.height-460);
     }
 };
 

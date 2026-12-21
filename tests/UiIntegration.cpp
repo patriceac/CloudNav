@@ -305,6 +305,7 @@ void RunScreens(const std::wstring& executable) {
         {L"folders", L"1 pending change", L"03-Personal-folders.png"},
         {L"settings", L"Cloud clients", L"04-Settings.png"},
         {L"error", L"Google Drive authorization expired.", L"07-Dashboard-actionable-error.png"},
+        {L"review", L"Sync paused for review", L"10-Dashboard-review.png"},
         {L"live", L"328 of 820 archive entries checked", L"08-Synchronization-ETA.png"}
     };
     for (const auto& screen : screens) {
@@ -312,6 +313,25 @@ void RunScreens(const std::wstring& executable) {
         Expect(app.main, screen.anchor);
         CheckBounds(app.main);
         Capture(app.main, screen.png);
+        if (std::wstring(screen.name)==L"review") {
+            Press(app.main,L"Review deletions");
+            Expect(app.main,L"0 selected");
+            Press(app.main,L"Select node_modules");
+            ExpectButton(app.main,L"Approve 40,468 & sync");
+            Expect(app.main,L"319 pending");
+            CheckBounds(app.main);
+            Capture(app.main,L"11-Review-deletions.png");
+            Press(app.main,L"Approve 40,468 & sync");
+            const auto confirm = Window(app.process.dwProcessId,L"CloudNav — review changes");
+            PostMessageW(confirm,TDM_CLICK_BUTTON,IDCANCEL,0);
+            Require(Wait([&]{return !IsWindow(confirm);}),"confirmation did not close");
+            Press(app.main,L"Back to summary");
+            Press(app.main,L"Review deletions");
+            ExpectButton(app.main,L"Clear node_modules");
+            Press(app.main,L"Cancel");
+            Press(app.main,L"Review deletions");
+            Expect(app.main,L"0 selected");
+        }
         if (std::wstring(screen.name)==L"live") {
             Require(Shows(app.main,L"ETA 16:24") && !Button(app.main,L"Analyze"),"active sync did not open directly");
             Press(app.main,L"Dashboard");
@@ -342,7 +362,7 @@ void RunScreens(const std::wstring& executable) {
             Require(Shows(app.main, L"1 file") && !Button(app.main, L"Travel/Itinerary.pdf"),
                 "path search did not narrow the transfer group");
             Press(app.main, L"Back to summary");
-            ExpectButton(app.main, L"Review & sync");
+            ExpectButton(app.main, L"Review deletions");
             Require(!IsWindowVisible(search), "search stayed visible on the summary");
         }
     }
@@ -705,7 +725,7 @@ int wmain(int argc, wchar_t** argv) {
         else throw std::runtime_error("unknown scenario");
     } catch (const std::exception& exception) { error = exception.what(); }
     Gdiplus::GdiplusShutdown(token);
-    const std::string json = error.empty() && screens ? "{\"passed\":true,\"screens\":9}" :
+    const std::string json = error.empty() && screens ? "{\"passed\":true,\"screens\":11}" :
         error.empty() && oneDrive ? "{\"passed\":true,\"startupDisabled\":true,\"uninstallSimulated\":true}" :
         error.empty() && hostGoogleReconnect ? "{\"passed\":true,\"host\":true,\"googleReconnect\":true,\"analysis\":true,\"copyStarted\":false}" : error.empty() && auth ? "{\"passed\":true,\"dialogFreeSetup\":true,\"singleAttemptGuard\":true,\"focusRestored\":true,\"cancelSetup\":true,\"simulated\":true}" : error.empty()
         ? (clients ? "{\"passed\":true,\"clientControls\":true,\"cancelPreservesState\":true,\"folderGuards\":true,\"downloadFailure\":true,\"simulated\":true}" : migrationReport ? "{\"passed\":true,\"summary\":true,\"filters\":true,\"partialResults\":true,\"staleReportCleared\":true,\"bounds\":true}" : "{\"passed\":true,\"visibility\":true,\"providerLabels\":true,\"unverifiedCopyDefault\":true,\"backupCopyGuard\":true,\"fullPaths\":true,\"selectedFoldersOnly\":true,\"safeConfirmation\":true,\"cancelPreservesPaths\":true,\"bounds\":true}")
