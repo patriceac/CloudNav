@@ -32,7 +32,8 @@ struct Canvas {
     void hit(Box b, const std::wstring& label, Action click);
     void button(Box b, const std::wstring& label, Action click, bool primary=false,
         bool enabled=true, wchar_t icon=0);
-    void search(Box b, const std::wstring& value, std::function<void(std::wstring)> changed);
+    void search(Box b, const std::wstring& value, std::function<void(std::wstring)> changed,
+                const wchar_t* placeholder=L"Search by file name or path");
     void scrollThumb(Box b, int travel, int range, int first, std::function<void(int)> move);
     void title(const std::wstring& label);
 };

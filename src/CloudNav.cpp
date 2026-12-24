@@ -4,6 +4,10 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <future>
+#include <chrono>
+#pragma comment(lib, "comdlg32.lib")
 #include <shellapi.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -33,6 +37,7 @@
 #include "version.h"
 #include "ui.h"
 #include "activity.h"
+#include "sync_view.h"
 #include "surface.h"
 #include "client_management.h"
 
@@ -1517,12 +1522,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const int rows=accumulated/WHEEL_DELTA;
         accumulated%=WHEEL_DELTA;
         if (!rows) return 0;
+        if (ScrollActivityFiles(rows)) return 0;
         if (g_history) ScrollHistory(rows);
         else if (g_page) g_page->scroll(rows);
         redraw(window);
         return 0;
     }
     case WM_KEYDOWN:
+        if (KeyActivityFiles(static_cast<UINT>(wParam))) return 0;
         if (g_history) {
             if (wParam==VK_ESCAPE) { g_history=false; g_expanded=-2; g_technical=false; }
             else if (wParam==VK_NEXT || wParam==VK_DOWN) ScrollHistory(1);

@@ -2,7 +2,7 @@
   <img src="assets/CloudNav-icon.png" width="132" alt="CloudNav icon">
 </p>
 
-# CloudNav 2.0.6
+# CloudNav 2.1.0
 
 CloudNav is a portable Windows 11 application for syncing OneDrive and Google Drive, managing personal folders and choosing what appears in File Explorer.
 
@@ -12,7 +12,8 @@ One standalone `.exe`, with no installer or additional application runtime.
 
 ## Using CloudNav
 
-- **Dashboard** shows saved cloud connections, the Windows sync schedule and recent results. Expand a result for details and suggested next steps. **View history** opens the local log. CloudNav keeps up to 64 summaries per Windows user in `%LOCALAPPDATA%\CloudNav\Migration\activity.json` and displays entries for the current account pair. Older results may lack file counts and sizes.
+- **Dashboard** shows saved cloud connections, the Windows sync schedule and recent results. Expand a run to see its files, actions and sizes. Click **File**, **Action** or **Size** to sort, then click again to reverse the order. Runs over six files add search, action filters, scrolling, **View all** and **Export CSV**. Export includes all matching rows in the selected order. **View history** opens earlier runs.
+  CloudNav keeps up to 64 local summaries and file lists per Windows user in `%LOCALAPPDATA%\CloudNav\Migration` (`activity.json` and `activity.sqlite3`), shown for the current account pair. Earlier runs may have summaries only. Failed or cancelled runs list recorded outcomes only. Transferred sizes count successful file copies and updates once, excluding retries and server-side moves.
 - When a sync is already running, CloudNav opens its live **Synchronization** view. **View progress** returns to it from the dashboard. The active step shows measured progress and an estimated finish when the rate is stable. A step estimate excludes subsequent work.
 - **X** hides CloudNav in the Windows system tray and keeps your sync running. Click the tray icon or launch CloudNav again to reopen the window. Right-click the icon and choose **Quit** to exit. CloudNav asks before stopping a manual sync. Scheduled syncs run independently.
 - **Synchronization** lets you connect accounts, choose a direction and analyze the plan. Up to four changes appear directly. Larger plans and plans with blocked or ignored items open as a summary. Open a group to expand folders, filter actions or search names and paths with **Ctrl+F**. **Back to summary** returns to the same analysis.

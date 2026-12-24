@@ -2,6 +2,7 @@
 
 #include "migration_logic.h"
 #include "sync_logic.h"
+#include "activity_store.h"
 #include "../third_party/nlohmann/json.hpp"
 #include <deque>
 #include <array>
@@ -19,6 +20,9 @@ public:
         std::string path;
         std::uint64_t bytes = 0;
         bool complete = false;
+        bool confirmed = false;
+        const char* failure = nullptr;
+        std::uint64_t reportedBytes = UINT64_MAX;
     };
     struct Display {
         int percent = 0;
@@ -81,7 +85,15 @@ public:
         const auto message = string("msg"), path = string("object"), level = string("level");
         if (level == "error" || level == "critical") {
             engineErrors_ = true;
-            if (!path.empty() && batch.files.count(path)) {
+            const auto file = batch.files.find(path);
+            if (file != batch.files.end() && !file->second.complete) {
+                // Don't retain raw provider errors (which may contain private URLs or tokens).
+                const auto has = [&](const char* s) { return message.find(s) != std::string::npos; };
+                file->second.failure = has("timeout") || has("timed out") || has("deadline exceeded") ? "Timeout" :
+                    has("locked") || has("Locked") || has("sharing violation") ? "File locked" :
+                    has("accessDenied") || has("Access denied") || has("permission denied") || has("forbidden") ? "Access denied" :
+                    has("quota") || has("rateLimitExceeded") || has("RATE_LIMIT_EXCEEDED") ? "Quota limit" :
+                    has("not found") ? "File not found" : "Transfer error";
                 failed_.insert(path);
                 active_.erase(path);
             }
@@ -94,6 +106,11 @@ public:
         const bool copied = message.rfind("Copied (", 0) == 0 || message.rfind("Multi-thread Copied (", 0) == 0;
         const bool moved = message.rfind("Moved (", 0) == 0 || message == "Deleted";
         if (level == "info" && (batch.move ? moved : copied)) {
+            const auto size = json.find("size");
+            if (size != json.end() && size->is_number_unsigned()) {
+                const auto file = batch.files.find(path);
+                if (file != batch.files.end()) file->second.reportedBytes = size->get<std::uint64_t>();
+            }
             Complete(path, now, false);
             Sample(now);
         }
@@ -122,7 +139,7 @@ public:
         // --update can legitimately skip a planned file that changed meanwhile.
         // Resolve such work only on exit code 0; do not call it a copied file.
         if (success) {
-            for (const auto& file : batches_.at(current_).files) Complete(file.first, now, !batches_.at(current_).move);
+            for (const auto& file : batches_.at(current_).files) Complete(file.first, now, !batches_.at(current_).move, false);
             failed_.clear();
             engineErrors_ = false;
         } else samples_.clear();
@@ -175,6 +192,7 @@ public:
     size_t CompletedFiles() const { return completedFiles_; }
     size_t CopiedFiles() const { return completedFiles_ - skippedFiles_; }
     size_t SkippedFiles() const { return skippedFiles_; }
+    const File& Result(size_t batch, const std::string& path) const { return batches_.at(batch).files.at(path); }
 
 private:
     struct Batch {
@@ -196,11 +214,13 @@ private:
     double lastAdvance_ = 0, lastLogical_ = 0, lastEstimate_ = -1, estimateTime_ = 0;
     bool engineErrors_ = false, googleQuota_ = false;
 
-    void Complete(const std::string& path, double now, bool skipped) {
+    void Complete(const std::string& path, double now, bool skipped, bool confirmed = true) {
         auto& files = batches_.at(current_).files;
         const auto found = files.find(path);
         if (found == files.end() || found->second.complete) return;
         found->second.complete = true;
+        found->second.confirmed = confirmed;
+        found->second.failure = nullptr; // A successful retry supersedes earlier failures.
         completedBytes_ += found->second.bytes;
         if (!found->second.bytes) ++completedZero_;
         --batches_[current_].remaining;
@@ -272,6 +292,52 @@ private:
 struct TransferBatches {
     std::map<SyncAction, size_t> actions;
     std::array<size_t, 3> conflicts{};
+
+    std::vector<activity::FileDetail> Details(const TransferProgress& progress,
+        const SyncAnalysis& analysis, const std::vector<SyncRow>& rows) const noexcept {
+        using activity::FileKind;
+        try {
+            std::vector<activity::FileDetail> details;
+            if (!progress.TotalFiles()) return details;
+            details.reserve(progress.CompletedFiles());
+            for (const auto& row : rows) {
+                if (!SyncChangesFiles(row.action)) continue;
+                const auto& path = row.path;
+                if (row.action == SyncAction::KeepBoth) {
+                    // Report one logical conflict, even though its resolution takes three batches.
+                    const auto& copy = progress.Result(conflicts[0], path);
+                    const auto& rename = progress.Result(conflicts[1], path);
+                    const auto& replace = progress.Result(conflicts[2], path);
+                    const auto failure = replace.failure ? replace.failure : rename.failure ? rename.failure : copy.failure;
+                    if (failure) details.push_back({path, FileKind::Failed, std::string("Failed · ") + failure, row.bytes});
+                    else if (replace.confirmed && rename.complete && copy.confirmed)
+                        details.push_back({path, FileKind::Conflict, "Kept both versions", row.bytes});
+                    else if (copy.confirmed)
+                        details.push_back({path, FileKind::Conflict, rename.complete ? "Preserved Google version on both" :
+                            "Preserved Google version on OneDrive", copy.bytes});
+                    continue;
+                }
+                const auto& file = progress.Result(actions.at(row.action), path);
+                if (!file.complete && !file.failure) continue; // Never started or interrupted without a receipt.
+                const bool google = row.action == SyncAction::ToGoogle || row.action == SyncAction::DeleteGoogle ||
+                    row.action == SyncAction::MoveGoogle;
+                const auto provider = google ? "Google Drive" : "OneDrive";
+                const auto& inventory = google ? analysis.google : analysis.oneDrive;
+                const bool copy = row.action == SyncAction::ToGoogle || row.action == SyncAction::ToOneDrive;
+                // Server-side operations use zero progress bytes but still have a real file size.
+                const auto bytes = file.reportedBytes != UINT64_MAX ? file.reportedBytes :
+                    copy ? file.bytes : inventory.at(path).size;
+                if (file.failure) details.push_back({path, FileKind::Failed, std::string("Failed · ") + file.failure, bytes});
+                else if (!file.confirmed) details.push_back({path, FileKind::Skipped, std::string("Skipped on ") + provider, bytes});
+                else if (IsArchiveDeletion(row.action))
+                    details.push_back({path, FileKind::Archived, std::string("Archived on ") + provider, bytes});
+                else if (!copy) details.push_back({path, FileKind::Moved, std::string("Moved on ") + provider, bytes});
+                else if (row.category == '*') details.push_back({path, FileKind::Updated, std::string("Updated on ") + provider, bytes});
+                else details.push_back({path, FileKind::Copied, std::string("Copied to ") + provider, bytes});
+            }
+            return details;
+        } catch (...) { return {}; } // History must never change the result of a sync.
+    }
 };
 
 inline TransferBatches PrepareTransferProgress(const SyncAnalysis& analysis, const std::vector<SyncRow>& rows, TransferProgress& progress) {

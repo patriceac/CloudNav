@@ -1,5 +1,6 @@
 #pragma once
 
+#include "activity_store.h"
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -19,6 +20,9 @@ struct ActivityEntry {
     std::wstring reason, technical;
     Remedy remedy = Remedy::None;
     std::wstring summary;
+    std::string account;
+    std::uint64_t completed = 0;
+    activity::FileCounts counts{};
 };
 
 struct DashboardActivity {
@@ -35,7 +39,7 @@ struct DashboardActivity {
 DashboardActivity ReadActivity(bool demoMode, int fixture=0) noexcept;
 void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnalysis& analysis,
                     const std::vector<SyncRow>& plan, const std::string& message, unsigned verifySeconds,
-                    unsigned maxDeletePercent = 101) noexcept;
+                    unsigned maxDeletePercent, const std::vector<activity::FileDetail>& details) noexcept;
 
 namespace activity {
 enum class Cause { Unknown, Interrupted, ArchiveInterrupted, Google, OneDrive, Network, Quota, Marker, RemovalLimit, Ambiguous, History, DeletionPending };
@@ -124,6 +128,10 @@ inline bool Remember(std::vector<Run>& history, const Run& run) {
             place->cause == Cause::Unknown && (run.cause != Cause::Unknown || (place->engineCode < 0 && run.engineCode >= 0))) {
             place->cause = run.cause;
             place->engineCode = run.engineCode;
+            return true;
+        }
+        if (run.measured && !place->measured && place->account == run.account && place->result == run.result) {
+            *place = run;
             return true;
         }
         if (place->result != 0 || (run.result == 0 && (place->measured || !run.measured))) return false;

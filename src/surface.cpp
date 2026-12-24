@@ -18,7 +18,7 @@ struct Display {
     double zoom = 1;
     HWND edit = nullptr;
     HWND description = nullptr;
-    std::wstring visibleText;
+    std::wstring visibleText, cue;
     std::function<void(std::wstring)> changed;
     std::vector<HWND> buttons;
     std::vector<Target> targets;
@@ -367,13 +367,16 @@ void reconcile(HWND window) {
 }
 }
 
-void Canvas::search(Box b,const std::wstring& value,std::function<void(std::wstring)> changed) {
+void Canvas::search(Box b,const std::wstring& value,std::function<void(std::wstring)> changed,const wchar_t* placeholder) {
     auto& d=display;
     if (!d.edit) {
         d.edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
             0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(SearchId)),GetModuleHandleW(nullptr),nullptr);
-        SendMessageW(d.edit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Search by file name or path"));
         SendMessageW(d.edit,EM_SETLIMITTEXT,32767,0);
+    }
+    if (d.cue!=placeholder) {
+        d.cue=placeholder;
+        SendMessageW(d.edit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(placeholder));
     }
     const bool focus=GetFocus()==d.edit;
     rect(b,White,focus?Blue:Border,8,focus?2:1);

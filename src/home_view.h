@@ -2,6 +2,7 @@
 using namespace cloudnav::view;
 using cloudnav::Remedy;
 #include "live_view.h"
+#include "activity_files_view.h"
 
 void Navigate(Tab target, Remedy action = Remedy::None, const CloudFolderHandoff* handoff = nullptr) {
     if (g_page && !g_page->leave()) return;
@@ -43,6 +44,7 @@ void Navigate(Tab target, Remedy action = Remedy::None, const CloudFolderHandoff
     }
     g_handoff.reset();
     g_history = false;
+    activity_files::full=false;
     g_expanded = -2;
     g_technical = false;
     SetFocus(g_window);
@@ -51,6 +53,13 @@ void Navigate(Tab target, Remedy action = Remedy::None, const CloudFolderHandoff
 
 void ShowActivity(cloudnav::DashboardActivity updated, bool first) {
     const bool finished = g_activity.running && !updated.running;
+    const int selected=activity_files::Selected();
+    if (selected>=0 && (selected>=static_cast<int>(updated.entries.size()) ||
+            updated.entries[selected].completed!=g_activity.entries[selected].completed ||
+            updated.entries[selected].account!=g_activity.entries[selected].account)) {
+        g_expanded=-1;
+        activity_files::full=false;
+    }
     g_activity = std::move(updated);
     if (!g_demoMode) SetTimer(g_window,kActivityTimer,g_activity.running?1500:5000,nullptr);
     if (first && g_activity.running && g_tab==Tab::Dashboard && !g_pendingTab && !g_history)
@@ -59,7 +68,7 @@ void ShowActivity(cloudnav::DashboardActivity updated, bool first) {
         clearActions();
         g_page.reset();
     } else if (finished && g_tab==Tab::Sync && !g_page) Navigate(Tab::Dashboard);
-    if (finished) { g_expanded = -2; g_technical = false; }
+    if (finished) { g_expanded = -2; g_technical = false; activity_files::full=false; }
 }
 
 void ActivityRows(Canvas& c, int top, int count) {
@@ -67,6 +76,19 @@ void ActivityRows(Canvas& c, int top, int count) {
     const int first = g_history ? g_historyOffset : 0;
     const int limit = (std::min)(count, static_cast<int>(entries.size()) - first);
     const int selected = g_expanded==-2 && !g_history && limit>0 && !entries.front().success ? 0 : g_expanded;
+    const int fileIndex=activity_files::Selected();
+    if (fileIndex>=first && fileIndex<first+limit) {
+        const int height=activity_files::Height(entries[fileIndex]);
+        c.rect({360,top,1142,68*limit+height+2});
+        for (int i=0;i<limit;++i) {
+            const int index=first+i;
+            const int y=top+i*68+(index>fileIndex?height:0);
+            if (i && index!=fileIndex+1) c.line(380,y,1484,y);
+            activity_files::RunRow(c,y+34,index,index==fileIndex);
+            if (index==fileIndex) activity_files::Details(c,y+68,index,height);
+        }
+        return;
+    }
     if (selected>=first && selected<first+limit) {
         const auto& item=entries[selected];
         const bool interrupted=item.files==L"Interrupted";
@@ -107,18 +129,9 @@ void ActivityRows(Canvas& c, int top, int count) {
     c.rect({360,top,1142,70*(std::max)(1,limit)+1});
     if (limit <= 0) c.text(395,top+34,1080,g_stateReady ? L"No sync activity yet." : L"Checking this PC…",25,400,Muted);
     for (int i=0; i<limit; ++i) {
-        const auto& item = entries[first+i];
         const int cy=top+35+i*68;
         if (i) c.line(380,cy-33,1484,cy-33);
-        if (item.success) c.check(410,cy,15,false);
-        else c.glyph(410,cy,0xE7BA,30,RGB(177,83,2));
-        c.text(454,cy-1,358,item.title);
-        c.text(835,cy-1,226,item.files,26,400,item.success?Ink:RGB(155,57,9));
-        c.text(1078,cy-1,166,item.size);
-        c.text(1268,cy-1,180,item.time);
-        c.chevron(1465,cy);
-        c.hit({362,cy-34,1138,68},item.title + L" — " + item.when + L" — " + item.files,
-            [index=first+i] {g_expanded=index; g_technical=false;});
+        activity_files::RunRow(c,cy,first+i,false);
     }
 }
 void ScrollHistory(int rows) {
@@ -128,6 +141,8 @@ void ScrollHistory(int rows) {
     redraw(g_window);
 }
 void History(Canvas& c) {
+    const int selected=activity_files::Selected();
+    if (selected>=0) {activity_files::AllFiles(c,selected); return;}
     c.title(L"Sync history");
     c.button({1220,100,283,57},g_tab==Tab::Dashboard?L"Dashboard":L"Synchronization",
         []{g_history=false; g_expanded=-2; g_technical=false;},false,true,0xE72B);
@@ -144,6 +159,8 @@ void History(Canvas& c) {
 
 void Dashboard(Canvas& c) {
     const auto& a=g_activity;
+    const int selected=activity_files::Selected();
+    if (selected>=0 && activity_files::full) { activity_files::AllFiles(c,selected); return; }
     const bool ready=g_stateReady && !ClientBusy();
     const bool connected=a.oneDriveReady && a.googleReady;
     const auto action=a.running || a.entries.empty() ? Remedy::None : a.entries.front().remedy;
@@ -155,7 +172,8 @@ void Dashboard(Canvas& c) {
         c.text(1271,127,180,L"View progress",27,400,White,Center);
         c.chevron(1470,129,false,White,18);
         if (ready) c.hit({1247,101,256,57},L"View progress",[]{Navigate(Tab::Sync);});
-        c.hit({382,200,1097,114},L"Sync in progress",[]{Navigate(Tab::Sync);});
+        if (selected<0 || activity_files::Height(a.entries[selected])<=350)
+            c.hit({382,200,1097,114},L"Sync in progress",[]{Navigate(Tab::Sync);});
     } else if (review) {
         c.button({1183,101,320,57},L"Review deletions",[]{Navigate(Tab::Sync,Remedy::ReviewDeletions);},true,ready);
     } else if (signIn || (connected && action!=Remedy::None)) {
@@ -167,7 +185,21 @@ void Dashboard(Canvas& c) {
         c.button({1057,101,216,57},L"Detailed sync",[]{ Navigate(Tab::Sync); },false,ready);
         c.button({1288,101,215,57},L"Sync now",[]{ Navigate(Tab::Sync,Remedy::Retry); },true,ready && connected,0xE895);
     }
-    c.rect({359,187,1143,471});
+    const int shift=selected>=0?activity_files::Height(a.entries[selected]):0;
+    const int activityTop=764-shift;
+    c.text(359,activityTop-47,765,L"Recent activity",38,700);
+    c.text(1301,activityTop-45,173,L"View history",26,400,Blue,Right);
+    c.chevron(1495,activityTop-44,false,Blue);
+    c.hit({1301,activityTop-72,204,55},L"View history",[]{openHistory(g_window);});
+    ActivityRows(c,activityTop,3);
+    if (selected>=0 && !a.entries[selected].success) {
+        const auto& entry=a.entries[selected];
+        const auto info=entry.reason+L"\n"+entry.details+L"\n\n"+entry.technical;
+        c.text(940,activityTop-45,300,L"Technical details",24,400,Blue,Right);
+        c.hit({956,activityTop-72,300,55},L"Technical details",[info]{MessageBoxW(g_window,info.c_str(),L"CloudNav",MB_OK);});
+    }
+    if (shift>350) return;
+    c.rect({359,187,1143,471-shift});
     std::wstring title, detail;
     if (!g_stateReady || a.running) {
         c.glyph(422,248,0xE895,56,Blue);
@@ -200,6 +232,13 @@ void Dashboard(Canvas& c) {
     }
     c.text(472,238,1008,title,signIn?39:40,700);
     c.text(474,281,a.running?630:1000,detail,c.measure(detail)>(a.running?630:996)?23:a.running?25:26,400,Muted);
+    if (shift && shift<=230) {
+        c.line(389,578-shift,1474,578-shift);
+        c.glyph(414,614-shift,0xE823,33);
+        c.text(452,613-shift,690,a.nextRun);
+        c.text(1155,613-shift,314,a.frequency,26,400,Ink,Right);
+    }
+    if (shift) return;
     c.logo({497,340,181,118},true);
     c.logo({1197,326,146,132},false);
     c.text(445,488,284,L"OneDrive",33,700,Ink,Center);
@@ -230,11 +269,6 @@ void Dashboard(Canvas& c) {
     c.circle(calendar+12,623,14,White);
     c.glyph(calendar+12,623,0xE895,22);
     c.text(1155,613,314,a.frequency,26,400,Ink,Right);
-    c.text(359,717,765,L"Recent activity",38,700);
-    c.text(1301,719,173,L"View history",26,400,Blue,Right);
-    c.chevron(1495,720,false,Blue);
-    c.hit({1301,692,204,55},L"View history",[]{openHistory(g_window);});
-    ActivityRows(c,764,3);
 }
 
 void ManageClient(bool one, Box anchor, bool allowed) {

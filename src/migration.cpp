@@ -137,6 +137,7 @@ struct DialogContext {
     std::vector<unsigned char> deletionSelection;
     SyncMode mode = SyncMode::ToGoogle;
     TransferProgress transferProgress;
+    TransferBatches transferBatches;
     TransferTuning tuning;
     size_t archivedFolders = 0;
     std::unique_ptr<LiveSync> live;
@@ -1269,7 +1270,8 @@ bool ExecuteSyncPlan(DialogContext& context, std::wstring& error, const std::vec
             L"--use-json-log", L"--stats", L"1s", L"--stats-log-level", L"NOTICE", L"--drive-skip-gdocs"};
     };
     const auto suffix = L".conflict-Google-" + stamp;
-    const auto batches = PrepareTransferProgress(context.sync, rows, context.transferProgress);
+    auto& batches = context.transferBatches;
+    batches = PrepareTransferProgress(context.sync, rows, context.transferProgress);
     context.tuning = {};
     context.archivedFolders = 0;
     const auto runTransfer = [&](std::vector<std::wstring>& args, size_t batch, SyncAction action,
@@ -1452,6 +1454,7 @@ int RunUnattendedSync(DialogContext& context, bool preview, bool publishHistory,
 
 DWORD WINAPI WorkerProc(void* parameter) {
     auto& context = *static_cast<DialogContext*>(parameter);
+    context.transferProgress = {}; // No receipts from a previous run if this one stops before transfer.
     std::vector<unsigned char> selection;
     selection.swap(context.deletionSelection); // Consume it even if acquiring the lock fails.
     bool success = false;
@@ -1624,8 +1627,11 @@ DWORD WINAPI WorkerProc(void* parameter) {
     if (!context.demoMode && IsSyncTask(context.task)) {
         const int result = context.cancelRequested ? 4 : success ? 0 : !locked ? 2 : unattendedCode == 3 ? 3 : 1;
         const bool quick = context.task == Task::QuickSync;
-        RecordActivity(false, context.mode, result, quick ? sync : context.sync, quick ? plan : context.plan,
-                       WideToUtf8(error), context.live ? context.live->VerifySeconds() : 0, quick ? kQuickSyncMaxDeletePercent : 0);
+        const auto& analysis = quick ? sync : context.sync;
+        const auto& rows = quick ? plan : context.plan;
+        RecordActivity(false, context.mode, result, analysis, rows, WideToUtf8(error),
+                       context.live ? context.live->VerifySeconds() : 0, quick ? kQuickSyncMaxDeletePercent : 0,
+                       context.transferBatches.Details(context.transferProgress, analysis, rows));
     }
     context.live.reset();
     if (locked) ReleaseMutex(mutex);
@@ -1765,7 +1771,8 @@ int RunScheduledCloudSync(HINSTANCE instance, int count, wchar_t** arguments) {
         {"message", WideToUtf8(error)}};
     if (!WriteEvidence(resultPath, report.dump(2))) result = 1;
     if (activityEligible) RecordActivity(true, context.mode, result, context.sync, context.plan, {},
-                                         context.live ? context.live->VerifySeconds() : 0);
+                                         context.live ? context.live->VerifySeconds() : 0, maxDeletePercent,
+                                         context.transferBatches.Details(context.transferProgress, context.sync, context.plan));
     context.live.reset();
     if (locked) ReleaseMutex(mutex);
     if (mutex) CloseHandle(mutex);

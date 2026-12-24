@@ -335,8 +335,11 @@ void DescribeDeletions(const Run& run, ActivityEntry& entry) {
         L"Unchecked files were awaiting review. No files were changed.";
 }
 
-ActivityEntry Describe(const Run& run) {
+ActivityEntry Describe(const Run& run, activity::FileCounts counts = {}) {
     ActivityEntry entry;
+    entry.completed = run.completed;
+    entry.account = run.account;
+    entry.counts = counts;
     entry.success = run.result == 0 && !run.reviewDeletions();
     entry.title = run.scheduled ? L"Scheduled sync" : run.copy ? L"Manual copy" : L"Manual sync";
     const FILETIME time = {static_cast<DWORD>(run.completed), static_cast<DWORD>(run.completed >> 32)};
@@ -346,7 +349,7 @@ ActivityEntry Describe(const Run& run) {
         if (!entry.success && !run.reviewDeletions()) entry.time += (local.wSecond < 10 ? L":0" : L":") + std::to_wstring(local.wSecond);
         entry.when = When(local, L"Today at ");
     }
-    entry.size = L"—";
+    entry.size = counts[0] ? sync_view::Size(run.bytes) : L"—";
     if (run.reviewDeletions()) {
         DescribeDeletions(run, entry);
         return entry;
@@ -492,14 +495,16 @@ DashboardActivity ReadActivity(bool demoMode, int fixture) noexcept {
             missing.account = account;
             activity::Remember(history, missing);
         }
-        for (const auto& run : history) if (run.account == account) dashboard.entries.push_back(Describe(run));
+        auto counts = activity::ReadRunCounts(account);
+        for (const auto& run : history) if (run.account == account)
+            dashboard.entries.push_back(Describe(run, counts[run.completed]));
     } catch (...) {} // An unavailable activity log must not prevent access to the settings.
     return dashboard;
 }
 
 void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnalysis& analysis,
                     const std::vector<SyncRow>& plan, const std::string& message, unsigned verifySeconds,
-                    unsigned maxDeletePercent) noexcept {
+                    unsigned maxDeletePercent, const std::vector<activity::FileDetail>& details) noexcept {
     try {
         const auto root = MigrationDirectory();
         if (root.empty()) return;
@@ -531,6 +536,15 @@ void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnaly
             run.verifySeconds = verifySeconds;
             run.files = std::count_if(plan.begin(), plan.end(), [](const SyncRow& row) { return SyncChangesFiles(row.action); });
             run.bytes = SyncPlannedBytes(analysis, plan);
+        }
+        if (activity::SaveFiles(run.account, run.completed, details) && !details.empty()) {
+            using activity::FileKind;
+            run.measured = true;
+            run.files = details.size();
+            run.bytes = 0;
+            for (const auto& file : details)
+                if (file.kind == FileKind::Copied || file.kind == FileKind::Updated || file.kind == FileKind::Conflict)
+                    run.bytes += file.bytes;
         }
         UpdateLog(root, run);
     } catch (...) {} // Activity is informational and never changes the engine's result.

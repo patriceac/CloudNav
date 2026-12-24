@@ -132,6 +132,30 @@ inline void TestTransferProgress() {
         merge.EndBatch(true, 3);
     }
     assert(merge.CopiedFiles() == 6 && merge.CompletedBytes() == 160);
+    const auto resolved = batches.Details(merge, plan, rows);
+    assert(resolved.size() == 2 && resolved[0].kind == activity::FileKind::Conflict && resolved[0].bytes == 50);
     PrepareTransferProgress(plan, SyncMode::ToGoogle, merge);
     assert(merge.TotalBytes() == 0 && merge.TotalFiles() == 0); // equal-time destination is preserved
+
+    // Activity uses receipts, not an unexecuted plan, and a retry supersedes its earlier error.
+    const std::vector<SyncRow> changes = {{"good", '*', SyncAction::ToOneDrive, 10},
+        {"bad", '-', SyncAction::ToOneDrive, 20}, {"later", '-', SyncAction::ToOneDrive, 30},
+        {"dir/old", '+', SyncAction::DeleteOneDrive}};
+    plan.oneDrive["dir/old"].size = 42;
+    const auto operations = PrepareTransferProgress(plan, changes, merge);
+    merge.BeginBatch(operations.actions.at(SyncAction::ToOneDrive), 0);
+    for (const auto* path : {"good", "bad"})
+        merge.Log(J{{"level","error"},{"object",path},{"msg","timeout"}}.dump(), 1);
+    merge.Log(R"json({"level":"info","object":"good","msg":"Copied (replaced existing)","size":12})json", 2);
+    merge.EndBatch(false, 3);
+    const auto partial = operations.Details(merge, plan, changes);
+    assert(partial.size() == 2 && partial[0].action == "Updated on OneDrive" && partial[0].bytes == 12);
+    assert(partial[1].action == "Failed · Timeout" && partial[1].bytes == 20);
+    merge.Log(copied("bad"), 4);
+    merge.EndBatch(true, 5);
+    merge.BeginBatch(operations.actions.at(SyncAction::DeleteOneDrive), 6);
+    merge.CompleteFolder("dir", 7);
+    const auto complete = operations.Details(merge, plan, changes);
+    assert(complete.size() == 4 && complete[1].kind == activity::FileKind::Copied && complete[2].kind == activity::FileKind::Skipped);
+    assert(complete[3].action == "Archived on OneDrive" && complete[3].bytes == 42);
 }

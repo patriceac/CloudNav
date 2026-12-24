@@ -1,8 +1,58 @@
 #pragma once
 #include "../src/activity.h"
+#include "../src/activity_store.h"
 #include <cassert>
+#include <chrono>
+#include <fstream>
+
+inline void TestActivityStore() {
+    using namespace cloudnav::activity;
+    const auto temp = std::filesystem::temp_directory_path() /
+        ("cloudnav-files-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert(std::filesystem::create_directory(temp));
+    const auto db = temp / "history.sqlite3", csv = temp / "files.csv";
+    const std::vector<FileDetail> files{
+        {"Été/B.txt", FileKind::Copied, "Copied to OneDrive", 23},
+        {"=A,\"x\"", FileKind::Failed, "Failed · Timeout", 2},
+        {"Archives/C.txt", FileKind::Archived, "Archived on OneDrive", 101}};
+    FileQuery q;
+    q.account = "pair";
+    q.completed = 1;
+    assert(SaveFiles(q.account, 1, files, db));
+    q.account = "other";
+    assert(!ReadFiles(q, db).available);
+    q.account = "pair";
+    const auto page = ReadFiles(q, db);
+    assert(page.available && page.total == 3 && page.rows.front().kind == FileKind::Failed);
+    assert(page.counts == ReadCounts(q.account, 1, db));
+    q.limit = 1;
+    q.sort = FileSort::Size;
+    q.descending = true;
+    assert(ReadFiles(q, db).rows.at(0).bytes == 101);
+    q.offset = 1;
+    q.sort = FileSort::File;
+    assert(ReadFiles(q, db).rows.at(0).bytes == 23);
+    q.sort = FileSort::Action;
+    q.offset = 0;
+    assert(ReadFiles(q, db).rows.at(0).kind == FileKind::Failed);
+    assert(ExportFiles(q, csv, db));
+    std::ifstream input(csv, std::ios::binary);
+    const std::string contents(std::istreambuf_iterator<char>(input), {});
+    assert(contents.find("\"'=A,\"\"x\"\"\"") != std::string::npos && contents.find("Archives/C.txt") != std::string::npos);
+    input.close();
+    q.search = L"été\\";
+    assert(ReadFiles(q, db).total == 1);
+    q.filter = FileKind::Archived;
+    assert(ReadFiles(q, db).total == 0);
+    assert(SaveFiles(q.account, 1, {files.front()}, db));
+    assert(ReadCounts(q.account, 1, db)[0] == 1);
+    for (unsigned i = 2; i <= 65; ++i) assert(SaveFiles(q.account, i, {}, db));
+    assert(ReadRunCounts(q.account, db).size() == 64 && !ReadFiles(q, db).available);
+    std::filesystem::remove_all(temp);
+}
 
 inline void TestActivity() {
+    TestActivityStore();
     using namespace cloudnav::activity;
     std::vector<Run> history;
     Run report;
