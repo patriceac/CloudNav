@@ -32,7 +32,7 @@ struct DashboardActivity {
     std::uint64_t started = 0, updated = 0, done = 0, total = 0, deadline = 0;
     int stage = -1, percent = -1, mode = 2;
     double eta = -1;
-    bool stale = false, manual = false, stepEta = false, batchEta = false;
+    bool stale = false, manual = false, batchEta = false;
     unsigned verifyingSeconds = 0, idleSeconds = 0;
     std::string step;
     std::uint64_t pending = 0, reused = 0, oneDriveRead = 0, googleRead = 0;
@@ -82,7 +82,7 @@ inline void EstimateFinish(DashboardActivity& a, const std::vector<Run>& history
     }
     if (samples<2) return;
     const double verification=static_cast<double>(seconds)/samples;
-    if (a.stage==2 && a.eta>0) { a.eta+=verification; a.stepEta=false; }
+    if (a.stage==2 && a.eta>0) a.eta+=verification;
     if (a.stage==3 && verification>a.verifyingSeconds) a.eta=verification-a.verifyingSeconds;
 }
 

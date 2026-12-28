@@ -103,16 +103,16 @@ inline void TestActivity() {
     deferred.result = 3;
     assert(deferred.reviewDeletions());
     cloudnav::DashboardActivity live;
-    live.stage=2; live.eta=60; live.stepEta=true;
+    live.stage=2; live.eta=60;
     worker.account="pair"; worker.verifySeconds=45;
     EstimateFinish(live,{worker,worker},"other");
-    assert(live.stepEta && live.eta==60);
+    assert(live.eta==60);
     live.batchEta=true;
     EstimateFinish(live,{worker,worker},"pair");
-    assert(live.stepEta && live.eta==60);
+    assert(live.eta==60);
     live.batchEta=false;
     EstimateFinish(live,{worker,worker},"pair");
-    assert(!live.stepEta && live.eta==105);
+    assert(live.eta==105);
     live.stage=3; live.total=1954; live.eta=220;
     EstimateFinish(live,{worker,worker},"pair");
     assert(live.eta==220); // A measured verification batch overrides historical duration.

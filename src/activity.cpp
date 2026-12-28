@@ -226,7 +226,6 @@ void ReadProgress(const Path& root, DashboardActivity& a, std::uint64_t limit) {
         a.oneDriveRead = data.value("oneDriveRead", 0ULL);
         a.googleRead = data.value("googleRead", 0ULL);
         a.batchEta = (stage==2 && data.value("batchEta", false)) || (stage==3 && total);
-        a.stepEta = stage==1 || (stage==2 && mode==2) || a.batchEta;
         a.verifyingSeconds = data.value("verifyingSeconds", 0u);
         a.stale = stale; a.eta = stale || eta < 0 || eta > 31536000 ? -1 : eta;
         if (!manual && a.running && limit) a.deadline = created + limit;

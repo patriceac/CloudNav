@@ -2,7 +2,7 @@
   <img src="assets/CloudNav-icon.png" width="132" alt="CloudNav icon">
 </p>
 
-# CloudNav 2.1.1
+# CloudNav 2.1.2
 
 CloudNav is a portable Windows 11 application for syncing OneDrive and Google Drive, managing personal folders and choosing what appears in File Explorer.
 

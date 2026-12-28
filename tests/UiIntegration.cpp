@@ -341,7 +341,7 @@ void RunScreens(const std::wstring& executable) {
             Expect(app.main,L"0 selected");
         }
         if (std::wstring(screen.name)==L"live") {
-            Require(Shows(app.main,L"ETA 16:24") && !Button(app.main,L"Analyze"),"active sync did not open directly");
+            Require(Shows(app.main,L"ETA: 16:24") && !Button(app.main,L"Analyze"),"active sync did not open directly");
             Press(app.main,L"Dashboard");
             Expect(app.main,L"A new sync started at 16:01:55.");
             Require(!Button(app.main,L"Sync now"),"running sync offers a duplicate");
