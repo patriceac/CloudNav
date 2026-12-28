@@ -140,7 +140,6 @@ class SyncPage final : public view::Page {
         }
         const double seconds = ProgressTime() - startedAt;
         resultInfo = seconds < 1 ? L"Less than 1 second elapsed" : FormatEta(seconds).substr(4) + L" elapsed";
-        if (state.copied) resultInfo = sync_view::Files(state.plan.size()) + L" compared   ·   " + resultInfo;
         if (interrupted) {
             const bool review = state.quickSync && update.unattendedCode == 3;
             phase = cancelled ? L"Operation cancelled" : review ? L"Sync needs review" : L"Operation interrupted";
@@ -160,9 +159,8 @@ class SyncPage final : public view::Page {
             state.operationPercent = 100;
             phase = state.copied ? direction == SyncMode::Bidirectional ? L"Synchronization complete" : L"Copy complete" :
                 canApply() ? L"Analysis complete" : L"Analysis requires attention";
-            stats = state.copied ? (state.quickSync ? L"Full sync complete" : L"Transfer complete") : L"";
-            details = state.copied ? (direction == SyncMode::Bidirectional ?
-                L"The two-way synchronization finished successfully." : L"You can now set up your personal folders.") : L"";
+            stats = state.copied ? sync_view::Files(state.plan.size()) + L" compared" : L"";
+            details = state.copied && direction != SyncMode::Bidirectional ? L"You can now set up your personal folders." : L"";
             if (state.analyzed) {
                 WriteMilestone(state,L"analysis-ready.json",state.sawAnalyzeProgress && canApply());
                 WriteMilestone(state,L"analysis-summary.json",state.sync.complete);
@@ -170,7 +168,7 @@ class SyncPage final : public view::Page {
                     (reviewRequested || state.sync.deletionReviewPending)) plan.browse(sync_view::Group::Deletions);
             } else if (state.copied && pendingDeletions) {
                 phase = state.quickSync ? L"Other files synced" : L"Selected changes applied";
-                stats = sync_view::Files(pendingDeletions) + L" still awaiting deletion approval.";
+                stats += L"   ·   " + sync_view::Files(pendingDeletions) + L" still awaiting deletion approval.";
                 details = L"Other files continue syncing automatically. Review deletions when you’re ready.";
             }
             if (state.copied && !state.quickSync) WriteMilestone(state,L"copied.json",state.progressConsistent);
@@ -298,7 +296,7 @@ class SyncPage final : public view::Page {
         const bool idle = state.task == Task::None;
         const bool results = !state.running && !state.plan.empty();
         const bool longError = interrupted && (details.find_first_of(L"\r\n") != std::wstring::npos || c.measure(details,24) > w-63);
-        const int body = longError ? 205 : 149+dy;
+        const int body = longError ? 205 : state.copied && details.empty() ? 98 : 149+dy;
         c.text(360,555,w,state.running ? L"Progress" : L"Details",36,700);
         c.rect({360,602,w,body+(idle || results ? 115 : 0)});
         if (state.running) {
@@ -315,7 +313,7 @@ class SyncPage final : public view::Page {
             const auto line2 = idle && details.empty() ?
                 L"Personal Vault, native Google documents and CloudNav archives are excluded." : details;
             c.text(391,650+dy,w-63,line1,25,400,Muted);
-            c.text(391,701+dy,w-63,line2,24,400,interrupted ? RGB(157,65,21) : Muted);
+            if (!line2.empty()) c.text(391,701+dy,w-63,line2,24,400,interrupted ? RGB(157,65,21) : Muted);
         }
         if (!idle && !results) return;
         const int footer = 602+body;

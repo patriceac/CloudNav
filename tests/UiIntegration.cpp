@@ -713,7 +713,8 @@ void RunMigrationReport(const std::wstring& executable) {
     Require(!Shows(page, L"Traffic (") && !Shows(page, L"for this plan"), "technical transfer status is visible");
     Capture(page, L"report-copying.png");
     ExpectButton(page, L"Set up folders");
-    Require(Shows(page,L"5 files compared") && Shows(page,L"elapsed") && !Shows(page,L"View operation details"),
+    Require(Shows(page,L"5 files compared") && Shows(page,L"elapsed") &&
+        !Shows(page,L"Transfer complete") && !Shows(page,L"View operation details"),
         "completed copy did not show an inline summary");
     Capture(page,L"report-complete.png");
     Press(page,L"View changes");
