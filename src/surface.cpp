@@ -125,6 +125,14 @@ void Canvas::text(int x, int cy, int w, const std::wstring& label, int size, int
     display.visibleText.append(label).append(L"\n");
     drawText(dc,x,cy,w,label,size,weight,color,align,false);
 }
+void Canvas::paragraph(Box b, const std::wstring& label, int size, COLORREF color) {
+    display.visibleText.append(label).append(L"\n");
+    RECT bounds{display.px(b.x),display.px(b.y),display.px(b.x+b.w),display.px(b.y+b.h)};
+    const auto old = SelectObject(dc,display.font(size,400));
+    SetTextColor(dc,color);
+    DrawTextW(dc,label.c_str(),static_cast<int>(label.size()),&bounds,DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    SelectObject(dc,old);
+}
 int Canvas::measure(const std::wstring& label, int size, int weight) {
     auto old = SelectObject(dc,display.font(size,weight));
     SIZE s = {};

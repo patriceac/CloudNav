@@ -20,6 +20,7 @@ struct Canvas {
     int width, height;   // virtual client dimensions, at least 1536 by 1024
     void text(int x, int cy, int w, const std::wstring& label, int size=26,
         int weight=400, COLORREF color=Ink, Align align=Left);
+    void paragraph(Box b, const std::wstring& label, int size, COLORREF color);
     int measure(const std::wstring& label, int size=26, int weight=400);
     void glyph(int cx, int cy, wchar_t code, int size=30, COLORREF color=Ink);
     void rect(Box b, COLORREF fill=White, COLORREF stroke=Border, int radius=10, int thickness=1);

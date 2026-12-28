@@ -709,9 +709,16 @@ void RunMigrationReport(const std::wstring& executable) {
     PostMessageW(review, TDM_CLICK_BUTTON, IDYES, 0);
     Expect(page, L"Syncing files");
     Expect(page, L"Copying to Google Drive");
+    Require(!Shows(page,L"View operation details"),"progress repeats the operation details link");
     Require(!Shows(page, L"Traffic (") && !Shows(page, L"for this plan"), "technical transfer status is visible");
     Capture(page, L"report-copying.png");
     ExpectButton(page, L"Set up folders");
+    Require(Shows(page,L"5 files compared") && Shows(page,L"elapsed") && !Shows(page,L"View operation details"),
+        "completed copy did not show an inline summary");
+    Capture(page,L"report-complete.png");
+    Press(page,L"View changes");
+    ExpectButton(page,L"Back to summary");
+    Press(page,L"Back to summary");
     Press(page, L"Analyze again");
     ExpectButton(page, L"Cancel");
     Require(!Button(page, L"Browse all changes") && !Button(page, L"Review & copy"), "stale report remained available");

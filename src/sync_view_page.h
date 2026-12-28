@@ -4,7 +4,8 @@ class SyncPage final : public view::Page {
     sync_view::PlanView plan;
     HWND window;
     SyncMode direction;
-    std::wstring phase = L"Ready to analyze", stats, details;
+    std::wstring phase = L"Ready to analyze", stats, details, resultInfo;
+    double startedAt = 0;
     bool interrupted = false;
     bool reviewRequested = false;
     size_t pendingDeletions = 0;
@@ -47,6 +48,8 @@ class SyncPage final : public view::Page {
         state.mode = direction;
         state.task = task;
         state.quickSync = task == Task::QuickSync;
+        startedAt = ProgressTime();
+        resultInfo.clear();
         state.running = true;
         state.cancelRequested = false;
         state.listingFailed = false;
@@ -135,6 +138,9 @@ class SyncPage final : public view::Page {
         } else if (update.task == Task::Copy) {
             plan.reset();
         }
+        const double seconds = ProgressTime() - startedAt;
+        resultInfo = seconds < 1 ? L"Less than 1 second elapsed" : FormatEta(seconds).substr(4) + L" elapsed";
+        if (state.copied) resultInfo = sync_view::Files(state.plan.size()) + L" compared   ·   " + resultInfo;
         if (interrupted) {
             const bool review = state.quickSync && update.unattendedCode == 3;
             phase = cancelled ? L"Operation cancelled" : review ? L"Sync needs review" : L"Operation interrupted";
@@ -289,31 +295,37 @@ class SyncPage final : public view::Page {
     void paintStatus(view::Canvas& c) {
         using namespace view;
         const int w = c.width-393, dy = state.running ? 58 : 0;
+        const bool idle = state.task == Task::None;
+        const bool results = !state.running && !state.plan.empty();
+        const bool longError = interrupted && (details.find_first_of(L"\r\n") != std::wstring::npos || c.measure(details,24) > w-63);
+        const int body = longError ? 205 : 149+dy;
         c.text(360,555,w,state.running ? L"Progress" : L"Details",36,700);
-        c.rect({360,602,w,264+dy});
+        c.rect({360,602,w,body+(idle || results ? 115 : 0)});
         if (state.running) {
             c.rect({391,636,w-62,14},Line,Clear,7);
             const int length = state.indeterminate ? (w-62)/5 : MulDiv(w-62,state.operationPercent,100);
             if (length>0) c.rect({391,636,length,14},Blue,Clear,7);
         }
-        const bool idle = state.task == Task::None;
-        const auto line1 = idle ? L"Select a direction and analyze both accounts before transferring files." : stats;
-        const auto line2 = idle && details.empty() ?
-            L"Personal Vault, native Google documents and CloudNav archives are excluded." : details;
-        c.text(391,650+dy,w-63,line1,25,400,Muted);
-        c.text(391,701+dy,w-63,line2,24,400,interrupted ? RGB(157,65,21) : Muted);
-        c.line(390,751+dy,c.width-64,751+dy);
-        if (!idle) {
-            c.text(391,808+dy,360,L"View operation details",26,400,Blue);
-            c.hit({391,781+dy,355,55},L"View operation details — "+phase,[this]{
-                const auto message = phase+L"\r\n\r\n"+stats+L"\r\n\r\n"+details;
-                MessageBoxW(window,message.c_str(),L"CloudNav",MB_OK | MB_ICONINFORMATION);
-            });
-        } else c.text(391,808,705,L"Analysis does not transfer files.",25,400,Muted);
-        if (!state.running && !state.plan.empty()) {
-            c.text(c.width-390,808+dy,295,state.copied ? L"View changes" : L"View results",26,400,Blue,Right);
-            c.chevron(c.width-72,808+dy,false,Blue);
-            c.hit({c.width-390,781+dy,343,55},L"View results",[this]{plan.browse(sync_view::Group::All);});
+        if (longError) {
+            // The status already appears above the accounts. Wrap the error here.
+            c.paragraph({391,623,w-63,body-42},details,24,RGB(157,65,21));
+        } else {
+            const auto line1 = idle ? L"Select a direction and analyze both accounts before transferring files." :
+                resultInfo.empty() ? stats : resultInfo;
+            const auto line2 = idle && details.empty() ?
+                L"Personal Vault, native Google documents and CloudNav archives are excluded." : details;
+            c.text(391,650+dy,w-63,line1,25,400,Muted);
+            c.text(391,701+dy,w-63,line2,24,400,interrupted ? RGB(157,65,21) : Muted);
+        }
+        if (!idle && !results) return;
+        const int footer = 602+body;
+        c.line(390,footer,c.width-64,footer);
+        if (idle) c.text(391,footer+57,705,L"Analysis does not transfer files.",25,400,Muted);
+        if (results) {
+            const auto action = state.copied ? L"View changes" : L"View results";
+            c.text(c.width-390,footer+57,295,action,26,400,Blue,Right);
+            c.chevron(c.width-72,footer+57,false,Blue);
+            c.hit({c.width-390,footer+30,343,55},action,[this]{plan.browse(sync_view::Group::All);});
             if (interrupted) {
                 int x = 363;
                 for (auto group : {sync_view::Group::Blocked,sync_view::Group::Conflicts,sync_view::Group::Ignored}) {
@@ -321,9 +333,9 @@ class SyncPage final : public view::Page {
                     const auto label = sync_view::Label(group);
                     const auto text = label + std::wstring(L"  ·  ") + sync_view::Files(plan.summary.count(group));
                     const int width = c.measure(text,25) + 35;
-                    c.text(x,919,width,text,25,400,Blue);
-                    c.chevron(x+width-14,919,false,Blue);
-                    c.hit({x,891,width,56},label,[this,group]{plan.browse(group);});
+                    c.text(x,footer+168,width,text,25,400,Blue);
+                    c.chevron(x+width-14,footer+168,false,Blue);
+                    c.hit({x,footer+140,width,56},label,[this,group]{plan.browse(group);});
                     x += width+40;
                 }
             }
