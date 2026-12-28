@@ -139,6 +139,8 @@ struct PlanView {
         std::wstring details = std::wstring(AnalysisCategory(row.category)) + L"  ·  " + fileSize(row);
         if (row.action == SyncAction::Ignored) {
             if (const auto* reason = FindIgnoredGooglePath(analysis.ignoredGooglePaths, row.path)) details = Wide(reason->reason);
+        } else if (row.action == SyncAction::PendingMove) {
+            details = L"An expected file changed, is missing or is ambiguous. Both paths are protected until this move can be verified.";
         } else if (row.action == SyncAction::Blocked) {
             details = analysis.complete ? L"Ambiguous name, path collision or unverified move." :
                 L"The analysis is incomplete. Analyze both accounts again before transferring files.";

@@ -384,13 +384,14 @@ inline void RunSyncLogicTests() {
             for (const auto& peer : {journal, verifiedJournal, moveComplete, std::string()}) {
                 auto resumed = moved;
                 assert(!LoadSharedSyncState(journal, peer, "move-pair", resumed, 1002) && resumed.pendingMoves.size() == 1);
-                assert(UnattendedSyncBlocker(resumed, resumed.Plan(SyncMode::Bidirectional), 10).empty());
+                assert(UnattendedSyncBlocker(resumed, resumed.Plan(SyncMode::Bidirectional), 10).empty() == (peer != verifiedJournal));
                 assert(!LoadSharedSyncState(peer, journal, "move-pair", resumed, 1002) && resumed.pendingMoves.size() == 1);
                 auto& target = movedOnGoogle ? resumed.oneDrive : resumed.google;
                 target[newPath] = original; // copy finished, old path still present
                 assert(rowAction(resumed.Plan(SyncMode::Bidirectional), "scan.pdf") == finishMove);
                 target["scan.pdf"] = changed;
-                assert(rowAction(resumed.Plan(SyncMode::Bidirectional), "scan.pdf") == SyncAction::Blocked);
+                assert(rowAction(resumed.Plan(SyncMode::Bidirectional), "scan.pdf") == SyncAction::PendingMove);
+                assert(!UnattendedSyncBlocker(resumed, resumed.Plan(SyncMode::Bidirectional), 10).empty());
                 target.erase("scan.pdf"); // deletion finished, final commit interrupted
                 assert(UnattendedSyncBlocker(resumed, resumed.Plan(SyncMode::Bidirectional), 10).empty());
                 (movedOnGoogle ? resumed.google : resumed.oneDrive)[newPath] = changed;
@@ -439,6 +440,37 @@ inline void RunSyncLogicTests() {
             moved.hasBaseline = false; moved.recovery = moved.recoveryExpired = true;
             assert(UnattendedSyncBlocker(moved, moved.Plan(SyncMode::Bidirectional), 10).empty());
         }
+    }
+    {   // Interrupted 2.1.0 mirrored v2 journal, including a partial removal.
+        SyncAnalysis resumed;
+        resumed.complete = true;
+        std::vector<SyncMove> moves;
+        SyncInventory previous;
+        for (int i = 0; i < 1954; ++i) {
+            const auto from = "old/~" + std::to_string(i), to = "new/~" + std::to_string(i);
+            auto copy = original;
+            copy.id = "od-" + std::to_string(i);
+            previous[from] = copy;
+            if (i) resumed.oneDrive[from] = copy;
+            auto source = original;
+            source.id = "gd-" + std::to_string(i);
+            resumed.google[to] = source;
+            moves.push_back({from, to, true, copy, source});
+            copy.id += "-new";
+            resumed.oneDrive[to] = copy;
+        }
+        const auto journal = SharedSyncState(SyncBaselineDocument("pair", previous, previous, false), "resume", true, 1000, moves, "remove");
+        assert(!LoadSharedSyncState(journal, journal, "pair", resumed, 1001) && resumed.mirroredRemove);
+        resumed.oneDrive["old/~1"].id = "replacement";
+        resumed.ignoredGooglePaths["new/~2"] = {2, "duplicate"};
+        resumed.oneDrive.erase("new/~3");
+        resumed.duplicateOneDrive.insert("old/~4");
+        const auto plan = resumed.Plan(SyncMode::Bidirectional);
+        assert(UnattendedSyncBlocker(resumed, plan, 10).empty());
+        assert(std::count_if(plan.begin(), plan.end(), [](const auto& row) { return row.action == SyncAction::MoveOneDrive; }) == 1949);
+        assert(std::none_of(plan.begin(), plan.end(), [](const auto& row) { return SyncChangesFiles(row.action) && row.action != SyncAction::MoveOneDrive; }));
+        for (int i = 1; i <= 4; ++i) for (const auto* prefix : {"old/~", "new/~"})
+            assert(rowAction(plan, prefix + std::to_string(i)) == SyncAction::PendingMove);
     }
     SyncAnalysis retry;
     retry.complete = true; retry.oneDrive = retry.google = beforeMove;

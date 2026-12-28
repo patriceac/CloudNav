@@ -18,7 +18,7 @@ enum class SyncMode { ToGoogle = 0, ToOneDrive = 1, Bidirectional = 2 };
 inline SyncMode SyncModeFromSetting(std::uint32_t value) {
     return value <= 2 ? static_cast<SyncMode>(value) : SyncMode::ToGoogle;
 }
-enum class SyncAction { None, ToGoogle, ToOneDrive, DeleteGoogle, DeleteOneDrive, KeepBoth, Ignored, Blocked, MoveGoogle, MoveOneDrive };
+enum class SyncAction { None, ToGoogle, ToOneDrive, DeleteGoogle, DeleteOneDrive, KeepBoth, Ignored, Blocked, MoveGoogle, MoveOneDrive, PendingMove };
 inline bool IsArchiveDeletion(SyncAction action) {
     return action == SyncAction::DeleteGoogle || action == SyncAction::DeleteOneDrive;
 }
@@ -124,6 +124,7 @@ inline const wchar_t* SyncActionLabel(SyncAction action) {
     case SyncAction::MoveOneDrive: return L"Finish move on OneDrive";
     case SyncAction::KeepBoth: return L"Conflict — keep both";
     case SyncAction::Ignored: return L"Ignored — duplicate Google Drive path";
+    case SyncAction::PendingMove: return L"Move pending — both paths protected";
     case SyncAction::Blocked: return L"Blocked";
     default: return L"Keep";
     }
@@ -266,7 +267,9 @@ inline SyncFile ReadSyncFileRow(const SyncJson& row, const std::string& path) {
     return file;
 }
 
-inline bool ReadSyncInventoryRows(const SyncJson& json, SyncInventory& inventory, std::string& error) {
+inline bool ReadSyncInventoryRows(const SyncJson& json, SyncInventory& inventory, std::string& error,
+    std::set<std::string>* duplicates = nullptr) {
+    if (duplicates) duplicates->clear();
     inventory.clear();
     try {
         if (!json.is_array()) throw std::runtime_error("Invalid inventory");
@@ -279,15 +282,18 @@ inline bool ReadSyncInventoryRows(const SyncJson& json, SyncInventory& inventory
                 continue;
             }
             if (directories.count(path)) throw std::runtime_error("File/folder collision: " + path);
-            if (!inventory.emplace(path, ReadSyncFileRow(row, path)).second)
-                throw std::runtime_error("Duplicate name: " + path);
+            if (!inventory.emplace(path, ReadSyncFileRow(row, path)).second) {
+                if (!duplicates) throw std::runtime_error("Duplicate name: " + path);
+                duplicates->insert(path);
+            }
         }
         return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
 
-inline bool ReadSyncInventory(const std::string& text, SyncInventory& inventory, std::string& error) {
-    try { return ReadSyncInventoryRows(SyncJson::parse(text), inventory, error); }
+inline bool ReadSyncInventory(const std::string& text, SyncInventory& inventory, std::string& error,
+    std::set<std::string>* duplicates = nullptr) {
+    try { return ReadSyncInventoryRows(SyncJson::parse(text), inventory, error, duplicates); }
     catch (const std::exception& e) { inventory.clear(); error = e.what(); return false; }
 }
 
@@ -392,6 +398,8 @@ struct SyncAnalysis {
     SyncInventory oneDrive, google, previousOneDrive, previousGoogle;
     SyncIgnoredPaths ignoredGooglePaths;
     std::vector<SyncMove> pendingMoves;
+    std::set<std::string> duplicateOneDrive;
+    bool removePhase = false, mirroredRemove = false;
     std::vector<std::string> archiveGenerations;
     std::set<std::pair<bool, std::string>> recoveryCopies; // destination is OneDrive
     std::string moveGeneration;
@@ -468,7 +476,8 @@ struct SyncAnalysis {
         const auto& moved = move.onGoogle ? google : oneDrive;
         const auto& other = move.onGoogle ? oneDrive : google;
         const auto source = moved.find(move.to), old = other.find(move.from), destination = other.find(move.to);
-        return !moved.count(move.from) && source != moved.end() && SyncSnapshotMatches(move.replacement, source->second) &&
+        return !duplicateOneDrive.count(move.from) && !duplicateOneDrive.count(move.to) &&
+            !moved.count(move.from) && source != moved.end() && SyncSnapshotMatches(move.replacement, source->second) &&
             (old == other.end() || SyncSnapshotMatches(move.original, old->second)) &&
             (destination == other.end() ? !requireDestination : SyncEquivalent(source->second, destination->second)) &&
             !FindIgnoredGooglePath(ignoredGooglePaths, move.from) && !FindIgnoredGooglePath(ignoredGooglePaths, move.to);
@@ -481,6 +490,18 @@ struct SyncAnalysis {
         for (const auto& item : ignoredGooglePaths) paths.insert(item.first);
         if (hasBaseline) for (const auto* inventory : {&previousOneDrive, &previousGoogle})
             for (const auto& item : *inventory) paths.insert(item.first);
+        // Protect both ends of each unsafe journal entry before the normal
+        // planner can turn an edit into a replacement or a fresh upload.
+        std::map<std::string, SyncAction> moveActions;
+        if (mode == SyncMode::Bidirectional) for (const auto& move : Moves()) {
+            if (!MoveMatches(move, removePhase)) {
+                paths.insert(move.from);
+                paths.insert(move.to);
+                moveActions[move.from] = moveActions[move.to] = SyncAction::PendingMove;
+            } else {
+                moveActions[move.from] = move.onGoogle ? SyncAction::MoveOneDrive : SyncAction::MoveGoogle;
+            }
+        }
         std::map<std::wstring, std::string> folded;
         std::map<std::wstring, std::string> folderSpellings;
         std::set<std::wstring> ambiguousFolders;
@@ -512,6 +533,11 @@ struct SyncAnalysis {
         }
         std::vector<SyncRow> rows;
         for (const auto& path : paths) {
+            const auto operation = moveActions.find(path);
+            if (complete && !collisions.count(path) && operation != moveActions.end() && operation->second == SyncAction::PendingMove) {
+                rows.push_back({path, '!', SyncAction::PendingMove});
+                continue;
+            }
             if (FindIgnoredGooglePath(ignoredGooglePaths, path)) {
                 rows.push_back({path, '~', SyncAction::Ignored, 0});
                 continue;
@@ -522,6 +548,7 @@ struct SyncAnalysis {
             const bool same = a && b && SyncEquivalent(od->second, gd->second);
             SyncRow row{path, same ? '=' : a && b ? '*' : a ? '+' : '-', SyncAction::None, 0};
             if (!complete || collisions.count(path)) { row.action = SyncAction::Blocked; row.category = '!'; }
+            else if (operation != moveActions.end()) row.action = operation->second;
             else if (mode == SyncMode::ToGoogle) {
                 if (a && (!b || (!same && od->second.time.substr(0, 19) > gd->second.time.substr(0, 19)))) row.action = SyncAction::ToGoogle;
             }
@@ -546,18 +573,6 @@ struct SyncAnalysis {
             if (row.action == SyncAction::KeepBoth) row.bytes = od->second.size + gd->second.size;
             rows.push_back(std::move(row));
         }
-        if (mode == SyncMode::Bidirectional) for (const auto& move : Moves()) {
-            auto old = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.path == move.from; });
-            const auto destination = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.path == move.to; });
-            if (!MoveMatches(move) || (destination != rows.end() && destination->action == SyncAction::Blocked)) {
-                if (old == rows.end()) rows.push_back({move.from, '!', SyncAction::Blocked});
-                else { old->action = SyncAction::Blocked; old->category = '!'; }
-            } else if (old != rows.end() && old->action != SyncAction::Blocked && old->action != SyncAction::Ignored) {
-                old->action = move.onGoogle ? SyncAction::MoveOneDrive : SyncAction::MoveGoogle;
-                old->bytes = 0;
-                old->editDeleteConflict = false;
-            }
-        }
         return rows;
     }
 
@@ -574,7 +589,7 @@ inline bool SameReviewedPath(const SyncAnalysis& before, const SyncAnalysis& now
         if (x == a.end() || y == b.end()) return x == a.end() && y == b.end();
         return x->second == y->second && x->second.id == y->second.id;
     };
-    return !FindIgnoredGooglePath(now.ignoredGooglePaths, path) &&
+    return !now.duplicateOneDrive.count(path) && !FindIgnoredGooglePath(now.ignoredGooglePaths, path) &&
         same(before.oneDrive, now.oneDrive) && same(before.google, now.google);
 }
 

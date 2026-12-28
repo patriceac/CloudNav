@@ -219,7 +219,13 @@ void ReadProgress(const Path& root, DashboardActivity& a, std::uint64_t limit) {
         if (manual && stale) return; // A GUI can outlive its sync.
         a.started = started; a.updated = updated; a.manual = manual; a.mode = mode;
         a.stage = stage; a.done = done; a.total = total; a.percent = percent;
-        a.batchEta = stage==2 && data.value("batchEta", false);
+        a.step = data.value("step", "");
+        a.pending = data.value("pending", 0ULL);
+        a.reused = data.value("reused", 0ULL);
+        a.idleSeconds = data.value("idleSeconds", 0u);
+        a.oneDriveRead = data.value("oneDriveRead", 0ULL);
+        a.googleRead = data.value("googleRead", 0ULL);
+        a.batchEta = (stage==2 && data.value("batchEta", false)) || (stage==3 && total);
         a.stepEta = stage==1 || (stage==2 && mode==2) || a.batchEta;
         a.verifyingSeconds = data.value("verifyingSeconds", 0u);
         a.stale = stale; a.eta = stale || eta < 0 || eta > 31536000 ? -1 : eta;
@@ -358,6 +364,13 @@ ActivityEntry Describe(const Run& run, activity::FileCounts counts = {}) {
         entry.remedy = Remedy::Analyze;
         entry.technical = L"CloudNav exit code " + std::to_wstring(run.result);
         if (run.engineCode >= 0) entry.technical += L"  ·  rclone exit code " + std::to_wstring(run.engineCode);
+    }
+    if (run.cause == Cause::MovePending) {
+        entry.status = L"Some moves need review";
+        entry.files = L"Moves pending";
+        entry.reason = L"CloudNav could not safely finish every move.";
+        entry.details = L"Check the pending files in this run’s activity, then analyze again.";
+        return entry;
     }
     switch (run.result) {
     case 0:

@@ -62,6 +62,11 @@ public:
         Sample(now);
     }
 
+    void ConfirmMove(size_t batch, const std::string& path, double now) {
+        current_ = batch;
+        Complete(path, now, false);
+    }
+
     size_t CompleteFolder(const std::string& path, double now) {
         if (current_ >= batches_.size() || !batches_[current_].move || !SafeSyncPath(path)) return 0;
         const auto& files = batches_[current_].files;
@@ -292,16 +297,19 @@ private:
 struct TransferBatches {
     std::map<SyncAction, size_t> actions;
     std::array<size_t, 3> conflicts{};
+    std::map<std::string, std::string> pendingMoves;
 
     std::vector<activity::FileDetail> Details(const TransferProgress& progress,
         const SyncAnalysis& analysis, const std::vector<SyncRow>& rows) const noexcept {
         using activity::FileKind;
         try {
             std::vector<activity::FileDetail> details;
+            details.reserve(progress.CompletedFiles() + pendingMoves.size());
+            for (const auto& pending : pendingMoves)
+                details.push_back({pending.first, FileKind::Failed, "Move pending · " + pending.second, 0});
             if (!progress.TotalFiles()) return details;
-            details.reserve(progress.CompletedFiles());
             for (const auto& row : rows) {
-                if (!SyncChangesFiles(row.action)) continue;
+                if (!SyncChangesFiles(row.action) || pendingMoves.count(row.path)) continue;
                 const auto& path = row.path;
                 if (row.action == SyncAction::KeepBoth) {
                     // Report one logical conflict, even though its resolution takes three batches.

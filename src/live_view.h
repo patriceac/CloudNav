@@ -107,12 +107,24 @@ void LiveSync(Canvas& c) {
         if (complete) c.check(410,cy+1,20,false);
         else if (active) c.glyph(410,cy+10,0xE895,41,Blue);
         else c.circle(411,cy+1,20,Clear,RGB(154,154,154),3);
-        c.text(464,cy,788,labels[i],31,700);
+        const auto label = !active || i!=3 ? labels[i] :
+            a.step=="verify" ? L"Verify moved files" : a.step=="remove" ? L"Recheck and retire old copies" :
+            a.step=="confirm" ? L"Confirm final cloud inventories" : a.step=="checkpoint" ? L"Save move checkpoint" :
+            a.step=="history" ? L"Save verified sync history" : L"Check cloud inventories";
+        c.text(464,cy,788,label,31,700);
         c.text(1240,cy,236,active?L"In progress":complete?L"Complete":L"Waiting",active?28:27,active?600:400,active?Blue:Muted,Right);
         if (active) {
             const bool known=a.total && a.percent>=0;
-            const auto stats=known ? LiveNumber(a.done)+L" of "+LiveNumber(a.total)+
-                (i==1?L" archive entries checked":L" files processed") : StageName(i)+L"…";
+            auto stats=known ? LiveNumber(a.done)+L" of "+LiveNumber(a.total)+
+                (i==1 ? L" archive entries checked" : i==3 && a.step=="verify" ? L" file pairs checked" :
+                    i==3 ? L" old copies processed" : L" files processed") : std::wstring(label)+L"…";
+            if (i==3 && known) {
+                if (a.pending) stats+=L" · "+LiveNumber(a.pending)+L" pending";
+                if (a.idleSeconds>=15) stats+=L" · No progress for "+TimeSpan(a.idleSeconds);
+                else if (a.reused && a.step=="verify") stats+=L" · "+LiveNumber(a.reused)+L" reused";
+            } else if ((i==0 || i==3) && (a.oneDriveRead || a.googleRead)) {
+                stats=L"Items read · OneDrive "+LiveNumber(a.oneDriveRead)+L" · Google Drive "+LiveNumber(a.googleRead);
+            }
             c.text(466,cy+35,920,stats,25,400,Muted);
             if (known) {
                 c.text(1370,cy+35,106,!a.percent && a.done ? L"<1%" : std::to_wstring(a.percent)+L"%",24,400,Muted,Right);

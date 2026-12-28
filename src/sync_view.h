@@ -13,7 +13,7 @@ enum class Group { Blocked, Conflicts, Deletions, Moves, Google, OneDrive, Ignor
 inline Group Classify(const SyncRow& row) {
     switch (row.action) {
     case SyncAction::Blocked: return Group::Blocked;
-    case SyncAction::Ignored: return Group::Ignored;
+    case SyncAction::PendingMove: case SyncAction::Ignored: return Group::Ignored;
     case SyncAction::KeepBoth: return Group::Conflicts;
     case SyncAction::DeleteGoogle: case SyncAction::DeleteOneDrive: return Group::Deletions;
     case SyncAction::MoveGoogle: case SyncAction::MoveOneDrive: return Group::Moves;

@@ -33,7 +33,9 @@ struct DashboardActivity {
     int stage = -1, percent = -1, mode = 2;
     double eta = -1;
     bool stale = false, manual = false, stepEta = false, batchEta = false;
-    unsigned verifyingSeconds = 0;
+    unsigned verifyingSeconds = 0, idleSeconds = 0;
+    std::string step;
+    std::uint64_t pending = 0, reused = 0, oneDriveRead = 0, googleRead = 0;
 };
 
 DashboardActivity ReadActivity(bool demoMode, int fixture=0) noexcept;
@@ -42,7 +44,7 @@ void RecordActivity(bool scheduled, SyncMode mode, int exitCode, const SyncAnaly
                     unsigned maxDeletePercent, const std::vector<activity::FileDetail>& details) noexcept;
 
 namespace activity {
-enum class Cause { Unknown, Interrupted, ArchiveInterrupted, Google, OneDrive, Network, Quota, Marker, RemovalLimit, Ambiguous, History, DeletionPending };
+enum class Cause { Unknown, Interrupted, ArchiveInterrupted, Google, OneDrive, Network, Quota, Marker, RemovalLimit, Ambiguous, History, DeletionPending, MovePending };
 // A local summary only. The sync engine's account-bound recovery journal is separate.
 struct Run {
     std::uint64_t completed = 0, files = 0, bytes = 0;
@@ -72,7 +74,7 @@ struct Run {
 // A two-way transfer still needs a fresh inventory and a history commit.
 // Include their duration only when we have comparable runs for this pair.
 inline void EstimateFinish(DashboardActivity& a, const std::vector<Run>& history, const std::string& account) {
-    if (a.stale || a.batchEta || a.mode!=2 || (a.stage!=2 && a.stage!=3) || account.empty()) return;
+    if (a.stale || a.batchEta || (a.stage==3 && a.total) || a.mode!=2 || (a.stage!=2 && a.stage!=3) || account.empty()) return;
     unsigned samples=0, seconds=0;
     for (const auto& r:history) if (r.account==account && r.result==0 && !r.copy && r.verifySeconds && r.verifySeconds<86400) {
         seconds+=r.verifySeconds;
@@ -94,7 +96,8 @@ inline void Diagnose(Run& run, const std::string& message) {
         const auto parsed = std::from_chars(message.data() + offset + 6, end, code);
         if (parsed.ec == std::errc{} && parsed.ptr < end && *parsed.ptr == ')') run.engineCode = code;
     }
-    if (run.engineCode == 4294967295) run.cause = has("Archive check: ") ? Cause::ArchiveInterrupted : Cause::Interrupted;
+    if (has("move(s) pending")) run.cause = Cause::MovePending;
+    else if (run.engineCode == 4294967295) run.cause = has("Archive check: ") ? Cause::ArchiveInterrupted : Cause::Interrupted;
     else if (has("invalid_grant") || has("authorization expired") || has("authorization has expired")) {
         const bool google = has("Google Drive") || has("cloudnav-gdrive");
         const bool oneDrive = has("OneDrive") || has("cloudnav-onedrive");

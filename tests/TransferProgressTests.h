@@ -4,7 +4,7 @@
 
 inline void TestTransferProgress() {
     using namespace cloudnav;
-    ArchiveProgress archive;
+    ItemProgress archive;
     archive.total = 100;
     for (int i = 1; i <= 4; ++i) archive.Complete(i * 5.);
     assert(archive.Eta(20) < 0);
@@ -14,6 +14,10 @@ inline void TestTransferProgress() {
     assert(archive.Eta(231) < 0); // A stall invalidates the old rate.
     archive.total = archive.done;
     assert(archive.Eta(232) < 0);
+    ItemProgress checks;
+    checks.total = 1954;
+    for (int i = 1; i <= 160; ++i) checks.Complete(i * 0.1);
+    assert(checks.Eta(16) > 179 && checks.Eta(16) < 180 && checks.Eta(46) < 0);
     using J = nlohmann::json;
     const auto copied = [](const std::string& path) {
         return J{{"level", "info"}, {"object", path}, {"msg", "Copied (new)"}}.dump();

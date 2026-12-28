@@ -62,11 +62,11 @@ inline SyncJson SaveSyncMoves(const std::vector<SyncMove>& moves) {
 inline std::vector<SyncMove> ReadSyncMoves(const SyncJson& rows) {
     if (!rows.is_array()) throw std::runtime_error("Invalid move journal");
     std::vector<SyncMove> moves;
-    std::set<std::pair<bool, std::string>> paths;
+    std::set<std::wstring> paths;
     for (const auto& row : rows) {
         SyncMove move{row.at("from").get<std::string>(), row.at("to").get<std::string>(), row.at("onGoogle").get<bool>()};
         if (!SafeSyncPath(move.from) || !SafeSyncPath(move.to) || SyncPathKey(move.from) == SyncPathKey(move.to) ||
-            !paths.emplace(move.onGoogle, move.from).second || !paths.emplace(move.onGoogle, move.to).second)
+            !paths.emplace(SyncPathKey(move.from)).second || !paths.emplace(SyncPathKey(move.to)).second)
             throw std::runtime_error("Invalid move journal path");
         move.original = ReadSyncFileRow(row.at("original"), move.from);
         move.replacement = ReadSyncFileRow(row.at("replacement"), move.to);
@@ -122,6 +122,7 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
     analysis.deletionReviewPending = false;
     analysis.pendingDeletionPaths.clear();
     analysis.pendingMoves.clear();
+    analysis.removePhase = analysis.mirroredRemove = false;
     analysis.archiveGenerations.clear();
     analysis.recoveryCopies.clear();
     analysis.moveGeneration.clear();
@@ -168,6 +169,8 @@ inline bool LoadSharedSyncState(const std::string& oneDrive, const std::string& 
             analysis.recoveryExpired = SyncRecoveryExpired(since, now);
             if (data.contains("moves")) {
                 analysis.pendingMoves = ReadSyncMoves(data.at("moves"));
+                analysis.removePhase = data.at("movePhase") == "remove" || (other.contains("movePhase") && other.at("movePhase") == "remove");
+                analysis.mirroredRemove = analysis.removePhase && oneDrive == google;
                 analysis.moveGeneration = data.at("generation").get<std::string>();
             }
             for (const auto* journal : {&data, &other}) if (!journal->empty() && journal->at("pending").get<bool>()) {
@@ -199,6 +202,9 @@ inline std::string UnattendedSyncBlocker(const SyncAnalysis& analysis, const std
         od += row.action == SyncAction::DeleteOneDrive;
         gd += row.action == SyncAction::DeleteGoogle;
     }
+    if (std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.action == SyncAction::PendingMove; }) &&
+        std::none_of(rows.begin(), rows.end(), [](const auto& r) { return SyncChangesFiles(r.action); }))
+        return "Pending moves need review.";
     const bool overLimit = od * 100.0 > analysis.oneDrive.size() * static_cast<double>(maxDeletePercent) ||
         gd * 100.0 > analysis.google.size() * static_cast<double>(maxDeletePercent);
     for (const auto& row : rows) {

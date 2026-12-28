@@ -30,15 +30,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the CloudNav inventory patch.'
 & git -C $projectRoot apply --unidiff-zero --directory=.third-party/rclone-source/rclone-1.75.0 --ignore-space-change --whitespace=nowarn (Join-Path $PSScriptRoot 'rclone-state.patch')
 if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the CloudNav history patch.' }
 New-Item -ItemType Directory -Force (Join-Path $source 'lib\cloudnavinventory') | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cloudnav-inventory\cache.go') -Destination (Join-Path $source 'lib\cloudnavinventory\cache.go')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cloudnav-inventory\cache_test.go') -Destination (Join-Path $source 'lib\cloudnavinventory\cache_test.go')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cloudnav-inventory\history.go') -Destination (Join-Path $source 'lib\cloudnavinventory\history.go')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cloudnav-inventory\history_test.go') -Destination (Join-Path $source 'lib\cloudnavinventory\history_test.go')
+foreach ($file in @('cache', 'cache_test', 'history', 'history_test', 'moves')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\$file.go") -Destination (Join-Path $source "lib\cloudnavinventory\$file.go")
+}
 foreach ($provider in @('onedrive', 'drive')) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\$provider.go") -Destination (Join-Path $source "backend\$provider\cloudnav.go")
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\${provider}_test.go") -Destination (Join-Path $source "backend\$provider\cloudnav_test.go")
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\${provider}_state.go") -Destination (Join-Path $source "backend\$provider\cloudnav_state.go")
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\${provider}_state_test.go") -Destination (Join-Path $source "backend\$provider\cloudnav_state_test.go")
+    foreach ($suffix in @('', '_test', '_state', '_state_test', '_moves', '_moves_test')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\$provider$suffix.go") -Destination (Join-Path $source "backend\$provider\cloudnav$suffix.go")
+    }
+}
+foreach ($file in @('move_batch', 'move_batch_test')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "cloudnav-inventory\$file.go") -Destination (Join-Path $source "cmd\moveto\$file.go")
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'rclone-cloudnav_test.go') -Destination (Join-Path $source 'lib\oauthutil\cloudnav_test.go')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'cloudnav-inventory\archive.go') -Destination (Join-Path $source 'cmd\moveto\cloudnav.go')
@@ -56,9 +57,9 @@ try {
     try {
         & $go test ./lib/oauthutil -run TestCloudNavReservedPortFallback -count=1
         if ($LASTEXITCODE -ne 0) { throw 'OAuth callback regression test failed.' }
-        & $go test ./lib/cloudnavinventory ./backend/onedrive ./backend/drive -run '^TestCloudNav' -count=1
+        & $go test ./lib/cloudnavinventory ./backend/onedrive ./backend/drive ./cmd/moveto -run '^TestCloudNav' -count=1
         if ($LASTEXITCODE -ne 0) { throw 'Incremental inventory regression tests failed.' }
-        & $go build -trimpath -buildvcs=false -ldflags '-s -w -X github.com/rclone/rclone/fs.Version=v1.75.0-cloudnav.9' -o $OutputPath .
+        & $go build -trimpath -buildvcs=false -ldflags '-s -w -X github.com/rclone/rclone/fs.Version=v1.75.0-cloudnav.10' -o $OutputPath .
         if ($LASTEXITCODE -ne 0) { throw 'Patched rclone build failed.' }
     } finally { Pop-Location }
 } finally {

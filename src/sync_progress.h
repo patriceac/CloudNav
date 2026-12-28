@@ -6,11 +6,11 @@
 
 namespace cloudnav {
 
-// Each candidate may need multiple lookups or finish at the first match.
+// Measure the current archive or move phase independently.
 // Measure completed candidates, never the number of remote requests.
-struct ArchiveProgress {
+struct ItemProgress {
     std::uint64_t done = 0, total = 0;
-    std::array<double, 32> times{};
+    std::array<double, 256> times{};
     std::size_t count = 0;
     double last = 0;
 

@@ -113,6 +113,12 @@ inline void TestActivity() {
     live.batchEta=false;
     EstimateFinish(live,{worker,worker},"pair");
     assert(!live.stepEta && live.eta==105);
+    live.stage=3; live.total=1954; live.eta=220;
+    EstimateFinish(live,{worker,worker},"pair");
+    assert(live.eta==220); // A measured verification batch overrides historical duration.
+    live.eta=-1;
+    EstimateFinish(live,{worker,worker},"pair");
+    assert(live.eta<0); // A stalled batch must not inherit a past run’s ETA.
     for (unsigned i = 1; i < 100; ++i) {
         report.completed = i;
         Remember(history, report);
