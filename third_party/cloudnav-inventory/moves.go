@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"golang.org/x/sync/singleflight"
 )
 
 // MoveFile is the exact lsjson snapshot in the mirrored move journal.
@@ -32,7 +33,10 @@ type MoveStore interface {
 
 // Share only short-lived parent lookups between workers. Each phase has
 // fresh stores. File metadata and conditional mutation tokens are never cached.
-type MoveFolders struct{ entries sync.Map }
+type MoveFolders struct {
+	entries sync.Map
+	loads   singleflight.Group
+}
 type moveFolder struct {
 	parent, name string
 	until        time.Time
@@ -43,16 +47,22 @@ func (folders *MoveFolders) Check(root, parent, dir string, lookup func(string) 
 		if parent == root || parent == "" || dir == "/" {
 			return fmt.Errorf("unexpected parent: %w", ErrMoveUnsafe)
 		}
-		cached, _ := folders.entries.Load(parent)
-		node, ok := cached.(moveFolder)
-		if !ok || time.Now().After(node.until) {
+		value, err, _ := folders.loads.Do(parent, func() (any, error) {
+			if cached, ok := folders.entries.Load(parent); ok && !time.Now().After(cached.(moveFolder).until) {
+				return cached, nil
+			}
 			next, name, err := lookup(parent)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			node = moveFolder{next, name, time.Now().Add(10 * time.Second)}
+			node := moveFolder{next, name, time.Now().Add(10 * time.Second)}
 			folders.entries.Store(parent, node)
+			return node, nil
+		})
+		if err != nil {
+			return err
 		}
+		node := value.(moveFolder)
 		if node.name != path.Base(dir) {
 			return fmt.Errorf("folder name changed: %w", ErrMoveUnsafe)
 		}

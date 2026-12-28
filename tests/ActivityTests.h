@@ -119,6 +119,18 @@ inline void TestActivity() {
     live.eta=-1;
     EstimateFinish(live,{worker,worker},"pair");
     assert(live.eta<0); // A stalled batch must not inherit a past run’s ETA.
+    cloudnav::ItemProgress batch;
+    batch.total = 1954;
+    for (unsigned i = 1; i <= 6; ++i) batch.Complete(i * 2.);
+    assert(batch.Eta(26) > 0 && batch.Eta(27) < 0);
+    batch.Retry({{"msg","MoveRetry"},{"provider","OneDrive"},{"status",429},{"retrySeconds",34}}, 13);
+    assert(batch.done == 6 && batch.Eta(14) < 0 && batch.retryReason == "OneDrive rate limit");
+    assert(cloudnav::RetryCountdown(batch.RetrySeconds(14.5)) == L"Retry in 33 s");
+    batch.Complete(15);
+    assert(batch.done == 7 && batch.retryReason == "OneDrive rate limit" && batch.RetrySeconds(16) == 31);
+    assert(cloudnav::RetryCountdown(batch.RetrySeconds(47)) == L"Retrying…");
+    batch.Complete(48);
+    assert(batch.done == 8 && batch.retryReason.empty() && batch.Eta(48) < 0);
     for (unsigned i = 1; i < 100; ++i) {
         report.completed = i;
         Remember(history, report);

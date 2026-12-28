@@ -1,6 +1,7 @@
 #pragma once
 
 #include "activity_store.h"
+#include "sync_progress.h"
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -33,7 +34,8 @@ struct DashboardActivity {
     int stage = -1, percent = -1, mode = 2;
     double eta = -1;
     bool stale = false, manual = false, batchEta = false;
-    unsigned verifyingSeconds = 0, idleSeconds = 0;
+    unsigned verifyingSeconds = 0, idleSeconds = 0, retrySeconds = 0;
+    std::wstring retryReason;
     std::string step;
     std::uint64_t pending = 0, reused = 0, oneDriveRead = 0, googleRead = 0;
 };

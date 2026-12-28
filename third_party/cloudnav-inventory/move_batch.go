@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/fs"
@@ -172,16 +173,24 @@ func runMoves(ctx context.Context, one, google inventory.MoveStore, request move
 			mu.Lock()
 			previous := state.Items[m.From]
 			mu.Unlock()
+			began := time.Now()
 			var proof string
 			var err error
 			if ids[m.Original.ID] != 1 || ids[m.Destination.ID] != 1 || ids[m.Replacement.ID] != 1 {
 				err = fmt.Errorf("ambiguous object ID: %w", inventory.ErrMoveUnsafe)
+			} else if !remove {
+				proof, err = m.check(work, one, google, false, previous)
 			} else {
-				proof, err = m.check(work, one, google, remove, previous)
+				for range 4 {
+					proof, err = m.check(inventory.BeginMoveCheck(work), one, google, true, previous)
+					if !errors.Is(err, inventory.ErrMoveRecheck) {
+						break
+					}
+				}
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			result := map[string]any{"object": m.From, "to": m.To, "level": "info", "msg": "Verified"}
+			result := map[string]any{"object": m.From, "to": m.To, "level": "info", "msg": "Verified", "time": time.Now().UTC().Format(time.RFC3339Nano), "elapsedMs": time.Since(began).Milliseconds()}
 			if err != nil {
 				if !errors.Is(err, inventory.ErrMoveUnsafe) && !errors.Is(err, fs.ErrorObjectNotFound) {
 					result["msg"], result["level"] = "Stopped", "error"
@@ -224,7 +233,10 @@ func init() {
 		Run: func(command *cobra.Command, args []string) {
 			cmd.CheckArgs(5, 5, command, args)
 			cmd.Run(false, false, command, func() error {
-				ctx := context.Background()
+				ctx := inventory.WithMoveReports(context.Background(), func(event map[string]any) {
+					event["phase"] = args[2]
+					_ = json.NewEncoder(os.Stdout).Encode(event)
+				})
 				if (args[2] != "verify" && args[2] != "remove") || !filter.GetConfig(ctx).InActive() || fs.GetConfig(ctx).DryRun || fs.GetConfig(ctx).Interactive {
 					return errors.New("invalid move phase or filters")
 				}

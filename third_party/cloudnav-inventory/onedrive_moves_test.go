@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -20,6 +22,9 @@ import (
 func TestCloudNavOneDriveMoves(t *testing.T) {
 	ctx, config := fs.AddConfig(context.Background())
 	config.LowLevelRetries = 4
+	var notice map[string]any
+	ctx = inventory.WithMoveReports(ctx, func(event map[string]any) { notice = event })
+	check := inventory.BeginMoveCheck(ctx)
 	name, attempts, deletes := "~draft", 0, 0
 	owner := "D"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +53,7 @@ func TestCloudNavOneDriveMoves(t *testing.T) {
 			}
 			attempts++
 			if attempts == 1 {
+				w.Header().Set("Retry-After", "1")
 				w.WriteHeader(503)
 				return
 			}
@@ -81,6 +87,10 @@ func TestCloudNavOneDriveMoves(t *testing.T) {
 			t.Fatal(spelling, err, tag)
 		}
 	}
+	if notice["provider"] != "OneDrive" || notice["status"] != 503 || notice["retrySeconds"] != int64(1) ||
+		!errors.Is(store.Trash(check, want.ID, "\"etag\""), inventory.ErrMoveRecheck) || deletes != 0 {
+		t.Fatal("missing provider notice or stale delete after retry", notice)
+	}
 	if attempts != 3 {
 		t.Fatal("missing bounded retry", attempts)
 	}
@@ -106,4 +116,35 @@ func TestCloudNavOneDriveMoves(t *testing.T) {
 		store.Trash(ctx, want.ID, "\"etag\"") != nil || deletes != 2 {
 		t.Fatal("If-Match guard", deletes)
 	}
+}
+
+func TestCloudNavConcurrentMoveFolders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var folders inventory.MoveFolders
+		var calls atomic.Int32
+		release := make(chan struct{})
+		lookup := func(string) (string, string, error) {
+			calls.Add(1)
+			<-release
+			return "root", "Docs", nil
+		}
+		for i := range 8 {
+			go func() {
+				dir := "Docs"
+				if i == 7 {
+					dir = "Other"
+				}
+				err := folders.Check("root", "folder", dir, lookup)
+				if (i == 7 && !errors.Is(err, inventory.ErrMoveUnsafe)) || (i != 7 && err != nil) {
+					t.Errorf("unexpected result for %q: %v", dir, err)
+				}
+			}()
+		}
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Errorf("expected a single parent lookup, got %d", calls.Load())
+		}
+	})
 }

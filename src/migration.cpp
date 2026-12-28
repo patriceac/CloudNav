@@ -240,7 +240,7 @@ bool ResourceMatchesFile(HINSTANCE instance, const std::wstring& path) {
 
 bool ExtractRclone(HINSTANCE instance, std::wstring& path, std::wstring& error, const std::wstring& fixtureRoot = {}) {
     const std::wstring root = fixtureRoot.empty() ? LocalAppDataPath() + L"\\CloudNav\\Runtime" : fixtureRoot;
-    path = root + L"\\rclone-v1.75.0-cloudnav.10.exe";
+    path = root + L"\\rclone-v1.75.0-cloudnav.11.exe";
     if (ResourceMatchesFile(instance, path)) return true;
     HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(IDR_RCLONE_EXE), RT_RCDATA);
     if (!resource) { error = L"The embedded rclone resource was not found."; return false; }
@@ -300,19 +300,21 @@ void PublishProgress(DialogContext& context, const TransferProgress::Display* tr
         live.next = now + 1000;
         std::uint64_t done = 0, total = 0, bytes = 0, totalBytes = 0;
         double eta = -1;
+        const auto seconds = static_cast<double>(now) / 1000.0;
         int percent = -1;
         if (live.stage == LiveSync::Verify && live.moves.total) {
             done = live.moves.done;
             total = live.moves.total;
             percent = static_cast<int>(100 * done / total);
-            eta = live.moves.Eta(ProgressTime());
+            eta = live.moves.Eta(seconds);
             if (context.dialog && !context.cancelRequested) {
                 const bool remove = live.step == "remove";
-                const auto idle = static_cast<unsigned>(ProgressTime() - live.moves.last);
+                const auto idle = static_cast<unsigned>(seconds - live.moves.last);
                 const auto stats = std::to_wstring(done) + L" of " + std::to_wstring(total) +
                     (remove ? L" old copies processed" : L" file pairs checked") +
                     L" · " + std::to_wstring(percent) + L"% · " + std::to_wstring(live.pending) + L" pending";
                 auto* update = new ProgressUpdate{(remove ? 82 : 80) + 2 * percent / 100, MigrationStage::Verifying, stats,
+                    !live.moves.retryReason.empty() ? Utf8ToWide(live.moves.retryReason) + L" · " + RetryCountdown(live.moves.RetrySeconds(seconds)) :
                     idle >= 15 ? L"No file completed for " + std::to_wstring(idle) + L" s · ETA unavailable" :
                         eta >= 0 ? FormatEta(eta) + L" for this step" : L"Measuring this step’s speed…",
                     remove ? L"Rechecking and retiring old copies" : L"Verifying moved files", true};
@@ -344,7 +346,8 @@ void PublishProgress(DialogContext& context, const TransferProgress::Display* tr
             {"mode", context.dialog ? context.mode : SyncMode::Bidirectional}, {"stage", live.stage},
             {"done", done}, {"total", total}, {"percent", percent}, {"step", live.step},
             {"pending", live.pending}, {"reused", live.reused}, {"oneDriveRead", live.read[0]}, {"googleRead", live.read[1]},
-            {"idleSeconds", live.moves.total ? static_cast<unsigned>(ProgressTime() - live.moves.last) : 0},
+            {"idleSeconds", live.moves.total ? static_cast<unsigned>(seconds - live.moves.last) : 0},
+            {"retryReason", live.moves.retryReason}, {"retrySeconds", live.moves.RetrySeconds(seconds)},
             {"eta", eta}, {"batchEta", transfer && transfer->batchEta},
             {"verifyingSeconds",live.VerifySeconds()}, {"bytes", bytes}, {"totalBytes", totalBytes}}.dump());
     } catch (...) {} // Progress reporting cannot abort the sync.
@@ -455,7 +458,11 @@ struct MoveBatch {
 
     void Receipt(DialogContext& context, const std::string& line) {
         const auto row = SyncJson::parse(line, nullptr, false);
-        if (!row.is_object() || !row.contains("to") || !row.contains("object")) return;
+        if (!row.is_object()) return;
+        if (!row.contains("to") || !row.contains("object")) {
+            if (context.live) context.live->moves.Retry(row, ProgressTime());
+            return;
+        }
         try {
             const auto path = row.at("object").get<std::string>();
             const auto it = expected.find(path);
@@ -2641,7 +2648,7 @@ int RunEmbeddedRcloneSelfTest(HINSTANCE instance, const std::wstring& resultPath
     HANDLE file = CreateFileW(resultPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (file == INVALID_HANDLE_VALUE) return 4;
     const std::string json = passed
-        ? "{\"passed\":true,\"embeddedVersion\":\"1.75.0-cloudnav.10\",\"readOnlyAnalysis\":true,\"copyAnalyzedListOnly\":true,\"sharedSyncAnalysis\":true,\"reverseCopy\":true,\"bidirectionalConflicts\":true,\"archivedDeletion\":true,\"parallelListings\":true,\"cancelBothListings\":true,\"silentListingProgress\":true,\"reviewedPlanReused\":true,\"changedLocalHistoryRejected\":true,\"interruptedRecovery\":true,\"journaledMoveRecovery\":true,\"moveRecoveryCases\":12,\"verifiedMovesWithoutArchive\":true,\"portableCloudHistory\":true,\"parallelHistoryReads\":true,\"overlappingAnalysisReads\":true,\"cancelAllAnalysisReads\":true,\"partialCloudHistory\":true,\"selectiveArchiveReview\":true,\"wholeFolderArchive\":true,\"unattendedPreview\":true}\n"
+        ? "{\"passed\":true,\"embeddedVersion\":\"1.75.0-cloudnav.11\",\"readOnlyAnalysis\":true,\"copyAnalyzedListOnly\":true,\"sharedSyncAnalysis\":true,\"reverseCopy\":true,\"bidirectionalConflicts\":true,\"archivedDeletion\":true,\"parallelListings\":true,\"cancelBothListings\":true,\"silentListingProgress\":true,\"reviewedPlanReused\":true,\"changedLocalHistoryRejected\":true,\"interruptedRecovery\":true,\"journaledMoveRecovery\":true,\"moveRecoveryCases\":12,\"verifiedMovesWithoutArchive\":true,\"portableCloudHistory\":true,\"parallelHistoryReads\":true,\"overlappingAnalysisReads\":true,\"cancelAllAnalysisReads\":true,\"partialCloudHistory\":true,\"selectiveArchiveReview\":true,\"wholeFolderArchive\":true,\"unattendedPreview\":true}\n"
         : SyncJson({{"passed", false}, {"failedStep", step}, {"error", WideToUtf8(error)}}).dump();
     DWORD written = 0;
     const bool wrote = WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written, nullptr) && written == json.size();

@@ -22,6 +22,7 @@ func (f *Fs) CloudNavMoveStore(ctx context.Context) (inventory.MoveStore, error)
 	if f.isTeamDrive || f.opt.SharedWithMe || f.opt.StarredOnly || f.opt.TrashedOnly {
 		return nil, fmt.Errorf("unsupported Google move view")
 	}
+	f.pacer = inventory.MovePacer(ctx, "Google Drive", f.pacer)
 	var value any
 	err := f.pacer.Call(func() (bool, error) {
 		var err error
@@ -53,10 +54,14 @@ func (s *cloudNavGoogleMoves) retry(ctx context.Context, err error) (bool, error
 		case 404, 409, 412, 423:
 			return false, fmt.Errorf("Google item unavailable or changed (HTTP %d): %w", e.Code, inventory.ErrMoveUnsafe)
 		case 429:
-			return true, err
+			return true, inventory.MoveHTTPError(err, e.Code, e.Header.Get("Retry-After"))
 		}
 	}
-	return s.f.shouldRetry(ctx, err)
+	retry, err := s.f.shouldRetry(ctx, err)
+	if e, ok := err.(*googleapi.Error); ok && retry {
+		err = inventory.MoveHTTPError(err, e.Code, e.Header.Get("Retry-After"))
+	}
+	return retry, err
 }
 
 func (s *cloudNavGoogleMoves) get(ctx context.Context, id string) (*drive.File, error) {
@@ -118,6 +123,9 @@ func (s *cloudNavGoogleMoves) Trash(ctx context.Context, id, version string) err
 		return fmt.Errorf("shared Google file or no conditional version: %w", inventory.ErrMoveUnsafe)
 	}
 	return s.f.pacer.Call(func() (bool, error) {
+		if err := inventory.FreshMoveCheck(ctx); err != nil {
+			return false, err
+		}
 		request := s.f.svc.Files.Update(id, &drive.File{Trashed: true}).Fields("id,trashed").Context(ctx)
 		request.Header().Set("If-Match", version)
 		info, err := request.Do()

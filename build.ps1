@@ -61,8 +61,8 @@ inline constexpr wchar_t kGoogleOAuthClientSecret[] = L"$googleClientSecret";
 "@
 [IO.File]::WriteAllText((Join-Path $generatedRoot 'google_oauth_config.h'), $oauthHeader, [Text.UTF8Encoding]::new($false))
 
-$rcloneVersion = '1.75.0-cloudnav.10'
-$rcloneExeSha256 = 'dea83e471e2f9d7984f870061c1c92fee658fc81de03074a0f679a255669d98a'
+$rcloneVersion = '1.75.0-cloudnav.11'
+$rcloneExeSha256 = '31a13997c7b80d39b30dd983b21394401f8f47a5c8db64d92d24095dcb9c21d6'
 $rcloneCache = Join-Path $projectRoot ".third-party\rclone\v$rcloneVersion"
 $rcloneExe = Join-Path $rcloneCache 'rclone.exe'
 $rcloneReady = (Test-Path -LiteralPath $rcloneExe) -and

@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include "surface.h"
+#include "version.h"
 #include "ui.h"
 #include <windowsx.h>
 #include <cmath>
@@ -289,7 +290,7 @@ void chrome(Canvas& c, Tab current, const NavigationHandler& navigate) {
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
         g.DrawImage(icon,display.px(28),display.px(1),display.px(72),display.px(72));
     }
-    c.text(113,34,197,L"CloudNav",30,600);
+    c.text(113,34,350,CLOUDNAV_TITLE,30,600);
     const auto window=c.window;
     const bool maximized=IsZoomed(window)!=FALSE;
     for (int i=0; i<3; ++i) {

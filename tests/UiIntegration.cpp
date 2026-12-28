@@ -319,6 +319,7 @@ void RunScreens(const std::wstring& executable) {
     for (const auto& screen : screens) {
         App app(executable, (std::wstring(L"--demo-screen ") + screen.name).c_str());
         Expect(app.main, screen.anchor);
+        Require(Shows(app.main,CLOUDNAV_TITLE),"visible title is missing the current version");
         CheckBounds(app.main);
         Capture(app.main, screen.png);
         if (std::wstring(screen.name)==L"review") {

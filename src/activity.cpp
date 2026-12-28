@@ -223,11 +223,19 @@ void ReadProgress(const Path& root, DashboardActivity& a, std::uint64_t limit) {
         a.pending = data.value("pending", 0ULL);
         a.reused = data.value("reused", 0ULL);
         a.idleSeconds = data.value("idleSeconds", 0u);
+        if (!stale && stage == 3 && total) {
+            const auto retry = data.value("retryReason", "");
+            a.retryReason.assign(retry.begin(), retry.end());
+            const auto delay = data.value("retrySeconds", 0u);
+            const auto elapsed = static_cast<unsigned>((now - updated) / 10000000);
+            a.retrySeconds = delay > elapsed ? delay - elapsed : 0;
+        }
         a.oneDriveRead = data.value("oneDriveRead", 0ULL);
         a.googleRead = data.value("googleRead", 0ULL);
         a.batchEta = (stage==2 && data.value("batchEta", false)) || (stage==3 && total);
         a.verifyingSeconds = data.value("verifyingSeconds", 0u);
-        a.stale = stale; a.eta = stale || eta < 0 || eta > 31536000 ? -1 : eta;
+        a.stale = stale;
+        a.eta = stale || !a.retryReason.empty() || a.idleSeconds >= 15 || eta < 0 || eta > 31536000 ? -1 : eta;
         if (!manual && a.running && limit) a.deadline = created + limit;
         a.running = true;
     } catch (const SyncJson::exception&) {} // A malformed snapshot must not hide activity.

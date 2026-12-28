@@ -3,6 +3,7 @@ package onedrive
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"path"
 	"strings"
 
@@ -18,6 +19,7 @@ type cloudNavOneMoves struct {
 }
 
 func (f *Fs) CloudNavMoveStore(ctx context.Context) (inventory.MoveStore, error) {
+	f.pacer = inventory.MovePacer(ctx, "OneDrive", f.pacer)
 	root, err := f.dirCache.FindDir(ctx, "", false)
 	if err != nil {
 		return nil, err
@@ -35,6 +37,14 @@ func (f *Fs) CloudNavMoveStore(ctx context.Context) (inventory.MoveStore, error)
 
 func (s *cloudNavOneMoves) Identity() string { return "onedrive:" + s.f.driveID + ":" + s.root }
 
+func retryMove(ctx context.Context, resp *http.Response, err error) (bool, error) {
+	retry, err := shouldRetry(ctx, resp, err)
+	if retry && resp != nil {
+		err = inventory.MoveHTTPError(err, resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	return retry, err
+}
+
 func (s *cloudNavOneMoves) get(ctx context.Context, id string) (*api.Item, error) {
 	drive, item, ok := strings.Cut(id, "#")
 	if !ok || !inventory.MoveID(drive) || !inventory.MoveID(item) {
@@ -48,7 +58,7 @@ func (s *cloudNavOneMoves) get(ctx context.Context, id string) (*api.Item, error
 		if resp != nil && resp.StatusCode == 404 {
 			return false, fs.ErrorObjectNotFound
 		}
-		return shouldRetry(ctx, resp, err)
+		return retryMove(ctx, resp, err)
 	})
 	if err != nil {
 		return nil, err
@@ -133,6 +143,9 @@ func (s *cloudNavOneMoves) Trash(ctx context.Context, id, version string) error 
 	opts.NoResponse = true
 	opts.ExtraHeaders = map[string]string{"If-Match": version}
 	return s.f.pacer.Call(func() (bool, error) {
+		if err := inventory.FreshMoveCheck(ctx); err != nil {
+			return false, err
+		}
 		resp, err := s.f.srv.Call(ctx, &opts)
 		if resp != nil {
 			switch resp.StatusCode {
@@ -145,6 +158,6 @@ func (s *cloudNavOneMoves) Trash(ctx context.Context, id, version string) error 
 		if err == nil {
 			return false, fmt.Errorf("unconfirmed OneDrive removal")
 		}
-		return shouldRetry(ctx, resp, err)
+		return retryMove(ctx, resp, err)
 	})
 }

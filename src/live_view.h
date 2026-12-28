@@ -42,9 +42,14 @@ std::uint64_t EstimatedEnd(const cloudnav::DashboardActivity& a) {
 }
 
 void DrawEta(Canvas& c, const cloudnav::DashboardActivity& a) {
+    if (!a.retryReason.empty()) {
+        c.text(1107,238,366,a.retryReason,26,700,Amber,Right);
+        c.text(1100,278,373,cloudnav::RetryCountdown(a.retrySeconds),26,400,Muted,Right);
+        return;
+    }
     const auto end=EstimatedEnd(a);
     const auto color=a.deadline && end>a.deadline ? Amber : Blue;
-    const auto label=end ? L"ETA: "+LocalClock(end,false,a.updated) : a.stale ? L"ETA unavailable" : L"Estimating…";
+    const auto label=end ? L"ETA: "+LocalClock(end,false,a.updated) : a.stale || a.idleSeconds>=15 ? L"ETA unavailable" : L"Estimating…";
     const int size=c.measure(label,36,700)>350?28:36;
     c.text(1107,238,366,label,size,700,color,Right);
     if (end) {
@@ -119,7 +124,7 @@ void LiveSync(Canvas& c) {
                     i==3 ? L" old copies processed" : L" files processed") : std::wstring(label)+L"…";
             if (i==3 && known) {
                 if (a.pending) stats+=L" · "+LiveNumber(a.pending)+L" pending";
-                if (a.idleSeconds>=15) stats+=L" · No progress for "+TimeSpan(a.idleSeconds);
+                if (a.idleSeconds>=15 && a.retryReason.empty()) stats+=L" · No progress for "+TimeSpan(a.idleSeconds);
                 else if (a.reused && a.step=="verify") stats+=L" · "+LiveNumber(a.reused)+L" reused";
             } else if ((i==0 || i==3) && (a.oneDriveRead || a.googleRead)) {
                 stats=L"Items read · OneDrive "+LiveNumber(a.oneDriveRead)+L" · Google Drive "+LiveNumber(a.googleRead);
